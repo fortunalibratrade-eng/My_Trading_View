@@ -4,8 +4,11 @@
   /* ============================================================
      STATE
      ============================================================ */
+  let appMode = "view";            // "view" (tampilan bersih) | "normal" | "backtest"
+  const books = { normal: null, backtest: null };   // buku trading TERPISAH per mode (saldo, posisi, pending, riwayat)
+  let pendingBacktestAfterLogin = false;
   const library = {};              // library[symbol][timeframe] = {n,time,open,high,low,close,volume,from,to}
-  const TF_ORDER = ["M1","M5","M15","M30","H1","H4","D1","W1"];
+  const TF_ORDER = ["M1","M5","M15","M30","H1","H4","D1","W1","MN"];
   let screens = [];                // {id, symbol, timeframe, view:{end,count}, replay:{active,index,playing,timer}}
   let activeScreenId = null;
   let nextScreenId = 1;
@@ -22,7 +25,7 @@
   let tradeLineHitboxes = [];      // clickable close/cancel buttons drawn on the chart
   let chartType = "candle";        // "candle" | "line"
   let drawTool = "cursor";         // "cursor" | "trend" | "hline" | "rect"
-  const drawings = {};             // drawings[screenId] = [{id,type,p1:{idx,price},p2:{idx,price}}]
+  const drawings = {};             // drawings[symbol] = [{id,type,p1:{t,price},p2:{t,price}}]  (t = epoch detik)
   let activeDrawingDraft = null;   // in-progress drawing while placing points
   let selectedDrawingId = null;
   let drawingDragState = null;     // {id, handle:'p1'|'p2'|'body', startPx, startPy, origP1, origP2}
@@ -38,9 +41,17 @@
   let candleColorsCustomized = false; // true once user manually picks a candle color; stops theme switches from overriding it
   let ctxMenuTarget = null;        // {drawingId} if the context menu was opened on top of a drawing
   let drawingsHidden = false;      // toolbar "mata" toggle — sembunyikan semua gambar tanpa menghapusnya
-  let indicatorSettings = {        // indikator chart — nonaktif sampai user aktifkan dari menu Indikator
-    ema20: false, ema50: false, sma50: false, rsi14: false
-  };
+  // indikator chart — nonaktif sampai user aktifkan dari menu Indikator (hanya parameter yang disimpan, bukan status aktif)
+  function IND_DEFAULTS(){
+    return {
+      ema1: { enabled:false, period:20, source:"close", color:"#2ea9ff" },
+      ema2: { enabled:false, period:50, source:"close", color:"#ff9f2e" },
+      sma1: { enabled:false, period:50, source:"close", color:"#c98bff" },
+      rsi:  { enabled:false, period:14, source:"close", color:"#c98bff", overbought:70, oversold:30 },
+      crossEma: false
+    };
+  }
+  let indicatorSettings = IND_DEFAULTS();
 
   const el = (id) => document.getElementById(id);
 
@@ -51,9 +62,8 @@
      sat visually on top and swallowed clicks meant for the new one ("kekunci di
      belakang"). closeAllPopovers() below is called before any popover opens so at
      most one is ever visible. */
-  const POPOVER_IDS = ["settingsPopover", "pendingPopover", "indicatorPopover", "clearPopover", "toolStylePopover", "authPopover"];
+  const POPOVER_IDS = ["pendingPopover", "indicatorPopover", "clearPopover", "toolStylePopover", "authPopover"];
   const POPOVER_TOGGLE_BTNS = {
-    settingsPopover: "settingsToggleBtn",
     pendingPopover: "pendingToggleBtn",
     indicatorPopover: "indicatorToggleBtn",
     clearPopover: "clearDrawBtn",
@@ -119,6 +129,11 @@
       "auth/missing-password": "Isi kata sandi dulu.",
       "auth/too-many-requests": "Terlalu banyak percobaan. Coba lagi beberapa saat lagi.",
       "auth/popup-closed-by-user": "Jendela Google ditutup sebelum selesai.",
+      "auth/unauthorized-domain": "Domain \"" + location.hostname + "\" belum diizinkan di Firebase. Buka Firebase Console → Authentication → Settings → Authorized domains → Add domain → " + location.hostname + ". (Atau buka aplikasi lewat http://localhost:PORT.)",
+      "auth/popup-blocked": "Popup login diblokir browser. Izinkan popup untuk situs ini lalu coba lagi.",
+      "auth/cancelled-popup-request": "Permintaan login sebelumnya dibatalkan. Coba klik sekali lagi.",
+      "auth/operation-not-allowed": "Metode login ini belum diaktifkan di Firebase Console (Authentication → Sign-in method).",
+      "auth/account-exists-with-different-credential": "Email ini sudah terdaftar dengan metode lain (mis. email/kata sandi). Masuk dengan metode itu.",
       "auth/network-request-failed": "Gagal terhubung ke server. Periksa koneksi internet.",
       "permission-denied": "Akses ditolak — cek Firestore Security Rules di Firebase Console (izinkan user membaca/menulis dokumennya sendiri di users/{uid}/backtests).",
       "unavailable": "Server cloud sedang tidak bisa dijangkau. Coba lagi.",
@@ -149,7 +164,7 @@
     }
   }
   if (fbAuth){
-    fbAuth.onAuthStateChanged((user) => updateAuthUI(user));
+    fbAuth.onAuthStateChanged((user) => { updateAuthUI(user); onAuthChangedForMode(user); });
   }
   el("authBtn").addEventListener("click", (e) => {
     e.stopPropagation();
@@ -171,7 +186,7 @@
     const provider = new firebase.auth.GoogleAuthProvider();
     fbAuth.signInWithPopup(provider)
       .then(() => { el("authPopover").classList.add("hidden"); })
-      .catch((err) => { if (err.code !== "auth/popup-closed-by-user") authShowError(authTranslateError(err)); });
+      .catch((err) => { if (err.code !== "auth/popup-closed-by-user" && err.code !== "auth/cancelled-popup-request") authShowError(authTranslateError(err)); });
   });
   el("authSignInBtn").addEventListener("click", () => {
     if (!fbAuth){ authShowError("Login belum siap — cek koneksi internet lalu muat ulang halaman."); return; }
@@ -247,6 +262,17 @@
     pause: '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>',
     skipforward: '<path d="M5 4l10 8-10 8V4Z"/><path d="M19 5v14"/>',
     rotateccw: '<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 3v6h6"/>',
+    ray: '<path d="M4 19 21 5"/><circle cx="4" cy="19" r="1.8"/>',
+    extendedline: '<path d="M2 21 22 3"/><circle cx="9" cy="15" r="1.5"/><circle cx="15" cy="9.6" r="1.5"/>',
+    menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+    layers: '<path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="M3 13l9 5 9-5"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    palette: '<path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.8-.9 1.5-1.9-.3-1 .4-2.1 1.5-2.1H17a4 4 0 0 0 4-4c0-5-4-10-9-10Z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7" r="1"/>',
+    help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.2a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 1-1 1.7"/><path d="M12 17h.01"/>',
+    shield: '<path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/>',
+    history: '<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 3v6h6"/><path d="M12 8v5l3 2"/>',
+    trendingup: '<path d="M3 17l6-6 4 4 8-8"/><path d="M15 7h6v6"/>',
+    barchart: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
     pencil: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
     list: '<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/>',
 download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
@@ -282,24 +308,52 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
      DATE HELPERS (tampil dalam WIB = UTC+7, sesuai script python)
      ============================================================ */
   const BULAN_ID = ["Jan","Feb","Mar","Apr","Mei","Jun","Jul","Agu","Sep","Okt","Nov","Des"];
-  function wibParts(unixSeconds){
-    const d = new Date((unixSeconds + 7*3600) * 1000); // shift to WIB, read as UTC fields
-    return {
-      day: d.getUTCDate(),
-      month: d.getUTCMonth(),
-      year: d.getUTCFullYear(),
-      hh: String(d.getUTCHours()).padStart(2,"0"),
-      mm: String(d.getUTCMinutes()).padStart(2,"0"),
-    };
+  /* Zona waktu tampilan: bawaan Pontianak (WIB, UTC+7); bisa diganti dari menu AL-HAZA > Waktu. */
+  const TZ_KEY = "alhaza_timezone_v1";
+  const TZ_DEFAULT = "Asia/Pontianak";
+  function validTz(tz){ try{ new Intl.DateTimeFormat("id-ID", { timeZone: tz }); return true; }catch(err){ return false; } }
+  function loadTz(){
+    try{ const v = localStorage.getItem(TZ_KEY); if (v && validTz(v)) return v; }catch(err){ /* ignore */ }
+    return TZ_DEFAULT;
+  }
+  let displayTz = loadTz();
+  const tzFmtCache = {};
+  function tzFormatter(tz){
+    return tzFmtCache[tz] || (tzFmtCache[tz] = new Intl.DateTimeFormat("id-ID", {
+      timeZone: tz, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric",
+      hour: "2-digit", minute: "2-digit", timeZoneName: "short" }));
+  }
+  function tzParts(unixSeconds, tz){
+    const o = {};
+    tzFormatter(tz || displayTz).formatToParts(new Date(unixSeconds * 1000)).forEach(p => { o[p.type] = p.value; });
+    return { day:+o.day, month:+o.month - 1, year:+o.year, hh:String(o.hour).padStart(2,"0"), mm:String(o.minute).padStart(2,"0"), name:o.timeZoneName || "" };
+  }
+  function tzOffsetSeconds(unixSeconds, tz){
+    const p = tzParts(unixSeconds, tz);
+    return Date.UTC(p.year, p.month, p.day, +p.hh, +p.mm) / 1000 - Math.floor(unixSeconds / 60) * 60;
+  }
+  // 00:00 pada tanggal kalender (y, m = 1..12, d) di zona tampilan -> epoch detik
+  function zonedMidnightToEpoch(y, m, d, tz){
+    const guess = Date.UTC(y, m - 1, d) / 1000;
+    let t = guess - tzOffsetSeconds(guess, tz);
+    t = guess - tzOffsetSeconds(t, tz);
+    return t;
   }
   function fmtDateShort(unixSeconds){
     if (!unixSeconds) return "—";
-    const p = wibParts(unixSeconds);
+    const p = tzParts(unixSeconds);
     return `${p.day} ${BULAN_ID[p.month]}, ${p.hh}:${p.mm}`;
   }
   function fmtDateFull(unixSeconds){
-    const p = wibParts(unixSeconds);
-    return `${p.day} ${BULAN_ID[p.month]} ${p.year}, ${p.hh}:${p.mm} WIB`;
+    const p = tzParts(unixSeconds);
+    return `${p.day} ${BULAN_ID[p.month]} ${p.year}, ${p.hh}:${p.mm} ${p.name}`;
+  }
+  function fmtAxisTime(unixSeconds, tf){
+    if (!unixSeconds) return "—";
+    const p = tzParts(unixSeconds);
+    if (tf === "MN") return `${BULAN_ID[p.month]} ${p.year}`;
+    if (tf === "D1" || tf === "W1") return `${p.day} ${BULAN_ID[p.month]} ${p.year}`;
+    return `${p.day} ${BULAN_ID[p.month]}, ${p.hh}:${p.mm}`;
   }
 
   /* ============================================================
@@ -333,50 +387,78 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     return diff * spec.contractSize * pos.volume;
   }
 
+  /* ---------- jam replay & helper pencarian (dipakai engine order + replay sub-bar M1) ---------- */
+  function lowerBound(arr, x, lo, hi){ while (lo < hi){ const mid = (lo + hi) >> 1; if (arr[mid] < x) lo = mid + 1; else hi = mid; } return lo; }
+  function upperBound(arr, x, lo, hi){ while (lo < hi){ const mid = (lo + hi) >> 1; if (arr[mid] <= x) lo = mid + 1; else hi = mid; } return lo; }
+  function getM1(symbol){ const l = library[symbol]; return l && l.M1 && l.M1.n > 0 ? l.M1 : null; }
+  // candle yang sedang terbentuk di mode sub-bar (OHLC dari M1 yang sudah tampil saja); null di luar mode itu
+  function subLive(scr){ return scr && scr.replay.active && scr.replay.sub ? scr.replay.live : null; }
+  function scrForSymbol(sym){
+    return screens.find(s => s.symbol === sym && s.replay.active) || screens.find(s => s.symbol === sym) || null;
+  }
+
   function currentPriceOf(scr){
     if (!scr || !scr.symbol || !library[scr.symbol] || !library[scr.symbol][scr.timeframe]) return null;
     const d = library[scr.symbol][scr.timeframe];
+    const lv = subLive(scr);
+    if (lv) return lv.c;
     const idx = scr.replay.active ? scr.replay.index : d.n - 1;
     return d.close[idx];
   }
 
-  // Live price for a position: prefer a screen currently tracking the same symbol+timeframe,
-  // otherwise fall back to the newest known candle for that symbol+timeframe.
+  // "Sekarang" menurut layar: waktu candle M1 terakhir (mode sub-bar) atau waktu candle terakhir yang tampil.
+  function replayTimeOf(scr){
+    if (!scr || !scr.symbol || !library[scr.symbol] || !library[scr.symbol][scr.timeframe]) return null;
+    const d = library[scr.symbol][scr.timeframe];
+    if (scr.replay.active && scr.replay.sub && scr.replay.m1 >= 0){
+      const m = getM1(scr.symbol);
+      if (m) return m.time[scr.replay.m1];
+    }
+    return d.time[scr.replay.active ? scr.replay.index : d.n - 1];
+  }
+
+  // Harga live posisi: ikut layar replay milik simbolnya, kalau tidak ada pakai candle terakhir.
   function priceForPosition(p){
-    const scr = screens.find(s => s.symbol === p.symbol && s.timeframe === p.timeframe);
+    const scr = scrForSymbol(p.symbol);
     if (scr){
       const price = currentPriceOf(scr);
       if (price !== null) return price;
     }
-    const d = library[p.symbol] && library[p.symbol][p.timeframe];
-    if (d) return d.close[d.n - 1];
+    const l = library[p.symbol];
+    const tf = l && TF_ORDER.find(t => l[t]);
+    if (tf) return l[tf].close[l[tf].n - 1];
     return p.openPrice;
   }
 
-  function closePosition(p, price, time){
+  function closePosition(p, price, time, reason){
     p.status = "closed";
     p.closePrice = price;
     p.closeTime = time;
+    p.closeReason = reason || "MANUAL";
     p.pnl = calcPnL(p, price);
+    p.pointsMoved = p.type === "buy" ? (price - p.openPrice) : (p.openPrice - price);
+    const risk = p.slAtOpen != null ? Math.abs(p.openPrice - p.slAtOpen) : 0;
+    p.rMultiple = risk > 0 ? p.pointsMoved / risk : null;
     account.balance += p.pnl;
     history.push(p);
     positions = positions.filter(x => x !== p);
   }
 
+  function closeTimeFor(p){
+    const t = replayTimeOf(scrForSymbol(p.symbol));
+    return t != null ? t : (p.__lastBarTime || Date.now()/1000);
+  }
+
   function manualClosePosition(id){
     const p = positions.find(x => x.id === id);
     if (!p) return;
-    const price = priceForPosition(p);
-    closePosition(p, price, p.__lastBarTime || (Date.now()/1000));
+    closePosition(p, priceForPosition(p), closeTimeFor(p), "MANUAL");
     refreshTradingUI();
   }
 
   function closeAllPositions(){
     if (positions.length === 0) return;
-    [...positions].forEach(p => {
-      const price = priceForPosition(p);
-      closePosition(p, price, p.__lastBarTime || (Date.now()/1000));
-    });
+    [...positions].forEach(p => closePosition(p, priceForPosition(p), closeTimeFor(p), "MANUAL"));
     refreshTradingUI();
   }
 
@@ -387,49 +469,59 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     refreshTradingUI();
   }
 
-  // Steps through candles (fromIdx, toIdx] for a symbol+timeframe, triggering pending
-  // orders and checking SL/TP on open positions bar-by-bar (so nothing gets skipped).
+  // Order & posisi milik SIMBOL (bukan satu timeframe), supaya tetap konsisten saat timeframe
+  // diganti dan saat replay memproses candle M1. bar = {h, l, t}.
+  function processBar(symbol, bar){
+    pendingOrders.filter(o => o.status === "pending" && o.symbol === symbol && bar.t > o.createdTime).forEach(o => {
+      const t = o.type;
+      const hit = (t === "buy_limit" && bar.l <= o.price) || (t === "sell_limit" && bar.h >= o.price) ||
+                  (t === "buy_stop" && bar.h >= o.price) || (t === "sell_stop" && bar.l <= o.price);
+      if (!hit) return;
+      o.status = "triggered";
+      positions.push({
+        id: nextOrderId++, symbol, timeframe: o.timeframe, type: t.startsWith("buy") ? "buy" : "sell",
+        volume: o.volume, openPrice: o.price, openTime: bar.t, sl: o.sl, tp: o.tp, slAtOpen: o.sl, tpAtOpen: o.tp,
+        status: "open", fromPending: true, __lastBarTime: bar.t, __openedAt: performance.now()
+      });
+    });
+    pendingOrders = pendingOrders.filter(o => o.status === "pending");
+
+    positions.filter(p => p.status === "open" && p.symbol === symbol).forEach(p => {
+      // jangan proses candle yang sudah lewat sebelum posisi dibuka (mis. setelah scrub mundur)
+      if (bar.t < p.openTime || (bar.t === p.openTime && !p.fromPending)) return;
+      p.__lastBarTime = bar.t;
+      let hitPrice = null, reason = null;
+      if (p.type === "buy"){
+        if (p.sl != null && bar.l <= p.sl){ hitPrice = p.sl; reason = "SL"; }
+        else if (p.tp != null && bar.h >= p.tp){ hitPrice = p.tp; reason = "TP"; }
+      } else {
+        if (p.sl != null && bar.h >= p.sl){ hitPrice = p.sl; reason = "SL"; }
+        else if (p.tp != null && bar.l <= p.tp){ hitPrice = p.tp; reason = "TP"; }
+      }
+      if (hitPrice != null) closePosition(p, hitPrice, bar.t, reason);
+    });
+  }
+
+  function hasWork(symbol){
+    return pendingOrders.some(o => o.status === "pending" && o.symbol === symbol) ||
+           positions.some(p => p.status === "open" && p.symbol === symbol);
+  }
+
+  // Memproses candle (fromIdx, toIdx] satu per satu agar tidak ada SL/TP yang terlewat.
   function processBarsForward(symbol, timeframe, fromIdx, toIdx){
     const d = library[symbol] && library[symbol][timeframe];
     if (!d) return;
-    const start = Math.max(0, fromIdx + 1);
-    for (let i = start; i <= toIdx; i++){
-      const bar = { h:d.high[i], l:d.low[i], t:d.time[i] };
-
-      pendingOrders
-        .filter(o => o.status === "pending" && o.symbol === symbol && o.timeframe === timeframe)
-        .forEach(o => {
-          let trigger = false, fillPrice = o.price;
-          if (o.type === "buy_limit"  && bar.l <= o.price) trigger = true;
-          if (o.type === "sell_limit" && bar.h >= o.price) trigger = true;
-          if (o.type === "buy_stop"   && bar.h >= o.price) trigger = true;
-          if (o.type === "sell_stop"  && bar.l <= o.price) trigger = true;
-          if (trigger){
-            o.status = "triggered";
-            positions.push({
-              id: nextOrderId++, symbol, timeframe,
-              type: o.type.startsWith("buy") ? "buy" : "sell",
-              volume: o.volume, openPrice: fillPrice, openTime: bar.t, openIndex: i,
-              sl: o.sl, tp: o.tp, status: "open", __lastBarTime: bar.t, __openedAt: performance.now()
-            });
-          }
-        });
-      pendingOrders = pendingOrders.filter(o => o.status === "pending");
-
-      positions
-        .filter(p => p.status === "open" && p.symbol === symbol && p.timeframe === timeframe)
-        .forEach(p => {
-          p.__lastBarTime = bar.t;
-          let hitPrice = null;
-          if (p.type === "buy"){
-            if (p.sl != null && bar.l <= p.sl) hitPrice = p.sl;
-            else if (p.tp != null && bar.h >= p.tp) hitPrice = p.tp;
-          } else {
-            if (p.sl != null && bar.h >= p.sl) hitPrice = p.sl;
-            else if (p.tp != null && bar.l <= p.tp) hitPrice = p.tp;
-          }
-          if (hitPrice != null) closePosition(p, hitPrice, bar.t);
-        });
+    const last = Math.min(toIdx, d.n - 1);
+    for (let i = Math.max(0, fromIdx + 1); i <= last && hasWork(symbol); i++){
+      processBar(symbol, { h:d.high[i], l:d.low[i], t:d.time[i] });
+    }
+  }
+  function processM1Forward(symbol, fromIdx, toIdx){
+    const m = getM1(symbol);
+    if (!m) return;
+    const last = Math.min(toIdx, m.n - 1);
+    for (let i = Math.max(0, fromIdx + 1); i <= last && hasWork(symbol); i++){
+      processBar(symbol, { h:m.high[i], l:m.low[i], t:m.time[i] });
     }
   }
 
@@ -455,11 +547,10 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   }
 
   function startDraftOrder(type){
+    if (appMode === "view"){ toast("Pilih MODE dulu untuk membuka Buy / Sell."); return; }
     const scr = getActiveScreen();
     if (!scr || !scr.symbol){ alert("Pilih pair terlebih dahulu di tab PAIRS."); return; }
-    const d = library[scr.symbol][scr.timeframe];
-    const idx = scr.replay.active ? scr.replay.index : d.n - 1;
-    const price = d.close[idx];
+    const price = currentPriceOf(scr);
     const spec = getSpec(scr.symbol);
     const spread = spec.pip * 2;
     const entry = type === "buy" ? price + spread/2 : price - spread/2;
@@ -488,11 +579,10 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   // Pending order: same draggable draft-preview flow as market orders, but the "entry"
   // line becomes the pending order's trigger price and is itself draggable.
   function startDraftPending(){
+    if (appMode === "view"){ toast("Pilih MODE dulu untuk membuka Buy / Sell."); return; }
     const scr = getActiveScreen();
     if (!scr || !scr.symbol){ alert("Pilih pair terlebih dahulu di tab PAIRS."); return; }
-    const d = library[scr.symbol][scr.timeframe];
-    const idx = scr.replay.active ? scr.replay.index : d.n - 1;
-    const curPrice = d.close[idx];
+    const curPrice = currentPriceOf(scr);
     const pendingType = el("pendingType").value; // buy_limit | sell_limit | buy_stop | sell_stop
     const type = pendingType.startsWith("buy") ? "buy" : "sell";
     const spec = getSpec(scr.symbol);
@@ -606,6 +696,8 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     parts.push("R/R 1:" + rrTxt);
     el("dtLabel").textContent = parts.join(" · ");
     el("dtSend").textContent = draftOrder.kind === "pending" ? "PASANG" : "KIRIM";
+    el("dtAddSl").classList.toggle("hidden", draftOrder.sl != null);
+    el("dtAddTp").classList.toggle("hidden", draftOrder.tp != null);
   }
 
   function sendDraftOrder(){
@@ -614,8 +706,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     if (!scr || scr.symbol !== draftOrder.symbol || scr.timeframe !== draftOrder.timeframe){
       alert("Pindah dulu ke chart pair yang sama dengan draft order ini."); return;
     }
-    const d = library[draftOrder.symbol][draftOrder.timeframe];
-    const idx = scr.replay.active ? scr.replay.index : d.n - 1;
+    const nowT = replayTimeOf(scr);
     const entry = draftOrder.entryPrice;
 
     if (draftOrder.sl != null){
@@ -633,13 +724,13 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       pendingOrders.push({
         id: nextOrderId++, symbol: draftOrder.symbol, timeframe: draftOrder.timeframe,
         type: draftOrder.pendingType, volume: vol, price: entry, sl: draftOrder.sl, tp: draftOrder.tp,
-        status: "pending", createdTime: d.time[idx]
+        status: "pending", createdTime: nowT
       });
     } else {
       positions.push({
         id: nextOrderId++, symbol: draftOrder.symbol, timeframe: draftOrder.timeframe, type: draftOrder.type,
-        volume: vol, openPrice: entry, openTime: d.time[idx], openIndex: idx,
-        sl: draftOrder.sl, tp: draftOrder.tp, status: "open", __lastBarTime: d.time[idx], __openedAt: performance.now()
+        volume: vol, openPrice: entry, openTime: nowT, slAtOpen: draftOrder.sl, tpAtOpen: draftOrder.tp,
+        sl: draftOrder.sl, tp: draftOrder.tp, status: "open", __lastBarTime: nowT, __openedAt: performance.now()
       });
       pulseAnimation(850);
     }
@@ -659,6 +750,19 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   el("sellBtn").addEventListener("click", () => startDraftOrder("sell"));
   el("dtSend").addEventListener("click", sendDraftOrder);
   el("dtCancel").addEventListener("click", cancelDraftOrder);
+  function addDraftLevel(kind){
+    if (!draftOrder) return;
+    const spec = getSpec(draftOrder.symbol);
+    const pts = Math.max(0.00001, parseFloat(el("slPointsInput").value) || spec.pip * 50);
+    const rr = Math.max(0.01, parseFloat(el("rrInput").value) || 1);
+    const e = draftOrder.entryPrice, buy = draftOrder.type === "buy";
+    if (kind === "sl"){ draftOrder.sl = buy ? e - pts : e + pts; el("slInput").value = draftOrder.sl.toFixed(spec.digits); }
+    else { draftOrder.tp = buy ? e + pts*rr : e - pts*rr; el("tpInput").value = draftOrder.tp.toFixed(spec.digits); }
+    updateDraftTicketLabel();
+    requestDraw();
+  }
+  el("dtAddSl").addEventListener("click", () => addDraftLevel("sl"));
+  el("dtAddTp").addEventListener("click", () => addDraftLevel("tp"));
   el("dtQty").addEventListener("change", () => {
     const v = Math.max(0.01, parseFloat(el("dtQty").value) || 0.01);
     el("dtQty").value = v.toFixed(2);
@@ -731,31 +835,300 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     el("pendingToggleBtn").classList.remove("active");
   });
 
-  /* ---------- settings popover (Muat Folder Data / Sumber GitHub, tucked out of the way) ---------- */
-  el("settingsToggleBtn").addEventListener("click", (e) => {
-    e.stopPropagation();
-    const pop = el("settingsPopover");
-    const willOpen = pop.classList.contains("hidden");
-    closeAllPopovers("settingsPopover");
-    pop.classList.toggle("hidden");
-    el("settingsToggleBtn").classList.toggle("active", willOpen);
+  /* ============================================================
+     MENU SIDEBAR (klik logo AL-HAZA): Data · Tampilan · Waktu · Bantuan
+     ============================================================ */
+  let menuSection = "data", menuCloseTimer = null;
+  function isMenuOpen(){ return !el("menuDrawer").classList.contains("hidden"); }
+  function showMenuSection(name){
+    menuSection = name;
+    document.querySelectorAll(".md-nav").forEach(b => b.classList.toggle("active", b.dataset.menu === name));
+    document.querySelectorAll(".md-section").forEach(sec => sec.classList.toggle("hidden", sec.dataset.menuPanel !== name));
+    el("menuDrawer").querySelector(".md-content").scrollTop = 0;
+    if (name === "data" || name === "time") refreshMt5Status();
+    if (name === "time") updateTimePreview();
+  }
+  function openMenu(section){
+    closeAllPopovers();
+    clearTimeout(menuCloseTimer);
+    el("menuScrim").classList.remove("hidden");
+    el("menuDrawer").classList.remove("hidden");
+    el("brandBtn").setAttribute("aria-expanded", "true");
+    showMenuSection(section || menuSection);
+    requestAnimationFrame(() => {
+      el("menuScrim").classList.add("open");
+      el("menuDrawer").classList.add("open");
+      el("menuCloseBtn").focus();
+    });
+  }
+  function closeMenu(){
+    if (!isMenuOpen()) return;
+    el("menuScrim").classList.remove("open");
+    el("menuDrawer").classList.remove("open");
+    el("brandBtn").setAttribute("aria-expanded", "false");
+    menuCloseTimer = setTimeout(() => {
+      el("menuScrim").classList.add("hidden");
+      el("menuDrawer").classList.add("hidden");
+    }, 270);
+    el("brandBtn").focus();
+  }
+  function initMenu(){
+    el("brandBtn").addEventListener("click", () => { if (isMenuOpen()) closeMenu(); else openMenu(); });
+    el("menuCloseBtn").addEventListener("click", closeMenu);
+    el("menuScrim").addEventListener("click", closeMenu);
+    document.querySelectorAll(".md-nav").forEach(b => b.addEventListener("click", () => showMenuSection(b.dataset.menu)));
+    el("emptyMenuBtn").addEventListener("click", () => openMenu("data"));
+  }
+
+  /* ============================================================
+     WAKTU: zona tampilan (bawaan Pontianak/WIB) + jam server broker
+     ============================================================ */
+  const TZ_QUICK = [["WIB · Pontianak","Asia/Pontianak"],["WITA · Makassar","Asia/Makassar"],["WIT · Jayapura","Asia/Jayapura"],["UTC","UTC"]];
+  const TZ_FALLBACK = ["UTC","Asia/Jakarta","Asia/Pontianak","Asia/Makassar","Asia/Jayapura","Asia/Singapore","Asia/Kuala_Lumpur","Asia/Bangkok",
+    "Asia/Hong_Kong","Asia/Tokyo","Asia/Dubai","Europe/London","Europe/Paris","Europe/Berlin","America/New_York","America/Chicago",
+    "America/Los_Angeles","Australia/Sydney","Pacific/Auckland"];
+  const BROKER_PRESETS = [["UTC+0", 0, false], ["UTC+2 / +3 (DST AS)", 2, true], ["UTC+3", 3, false]];
+  let lastStatus = null, mt5DatesInit = false;
+
+  function allTimeZones(){
+    let z = [];
+    try{ z = Intl.supportedValuesOf("timeZone"); }catch(err){ /* browser lama */ }
+    if (!z.length) z = TZ_FALLBACK.slice();
+    if (!z.includes("UTC")) z.push("UTC");
+    return z;
+  }
+  function fmtUtcOffset(h){
+    const a = Math.abs(h), hh = Math.floor(a), mm = Math.round((a - hh) * 60);
+    return "UTC" + (h < 0 ? "−" : "+") + hh + (mm ? ":" + String(mm).padStart(2, "0") : "");
+  }
+  function updateTzChips(){
+    el("tzQuick").querySelectorAll(".wl-tf-chip").forEach(c => c.classList.toggle("loaded", c.dataset.tz === displayTz));
+  }
+  function updateTimePreview(){
+    const now = Date.now() / 1000, p = tzParts(now);
+    el("tzInfo").textContent = displayTz.replace(/_/g, " ") + " · " + p.name + " · " + fmtUtcOffset(tzOffsetSeconds(now) / 3600) + " · sekarang " + p.hh + ":" + p.mm;
+  }
+  function setDisplayTz(tz){
+    if (!validTz(tz)) return;
+    displayTz = tz;
+    try{ localStorage.setItem(TZ_KEY, tz); }catch(err){ /* ignore */ }
+    if (![...el("tzSelect").options].some(o => o.value === tz)){
+      const o = document.createElement("option"); o.value = tz; o.textContent = tz.replace(/_/g, " "); el("tzSelect").appendChild(o);
+    }
+    el("tzSelect").value = tz;
+    updateTzChips(); updateTimePreview();
+    requestDraw(); updateReplayUI(); renderBacktestBody();
+  }
+  function brokerTodayIso(){ return lastStatus && lastStatus.broker_today ? lastStatus.broker_today : isoDay(Date.now()); }
+  function initMt5DatesOnce(st){
+    if (mt5DatesInit || !st.broker_today) return;
+    mt5DatesInit = true;
+    el("mt5To").value = st.broker_today;
+    el("mt5From").value = addDays(st.broker_today, -30);
+  }
+  function renderBrokerUI(st){
+    const cfg = st.settings || {};
+    if (document.activeElement !== el("brokerOffset")) el("brokerOffset").value = cfg.server_utc_offset_hours;
+    el("brokerModeFixed").checked = !cfg.broker_dst;
+    el("brokerModeDst").checked = !!cfg.broker_dst;
+    const txt = st.broker_now ? "Waktu broker sekarang: " + st.broker_now + " (" + fmtUtcOffset(st.broker_offset_now_h) + ")" : "";
+    el("brokerNow").textContent = txt;
+    el("mt5BrokerHint").textContent = st.broker_now ? "· jam broker, sekarang " + st.broker_now.slice(11) : "";
+  }
+  async function saveBrokerSettings(){
+    const v = parseFloat(el("brokerOffset").value);
+    if (isNaN(v) || v < -12 || v > 14){ toast("Offset harus antara -12 dan 14 jam."); return; }
+    try{
+      await apiJson("/settings", "POST", { server_utc_offset_hours: v, broker_dst: el("brokerModeDst").checked });
+      toast("Jam broker tersimpan — berlaku untuk tarik data & impor berikutnya.");
+      await refreshMt5Status();
+    }catch(err){ toast(err.message); }
+  }
+  function initTimeSettings(){
+    const sel = el("tzSelect");
+    const indo = ["Asia/Pontianak","Asia/Jakarta","Asia/Makassar","Asia/Jayapura"];
+    const group = (label, arr) => {
+      const g = document.createElement("optgroup"); g.label = label;
+      arr.forEach(z => { const o = document.createElement("option"); o.value = z; o.textContent = z.replace(/_/g, " "); g.appendChild(o); });
+      sel.appendChild(g);
+    };
+    group("Indonesia", indo);
+    group("Semua zona waktu", allTimeZones().filter(z => !indo.includes(z)));
+    if (![...sel.options].some(o => o.value === displayTz)){ const o = document.createElement("option"); o.value = displayTz; o.textContent = displayTz; sel.appendChild(o); }
+    sel.value = displayTz;
+    sel.addEventListener("change", () => setDisplayTz(sel.value));
+    TZ_QUICK.forEach(([label, tz]) => {
+      const chip = document.createElement("span");
+      chip.className = "wl-tf-chip"; chip.dataset.tz = tz; chip.textContent = label;
+      chip.addEventListener("click", () => setDisplayTz(tz));
+      el("tzQuick").appendChild(chip);
+    });
+    BROKER_PRESETS.forEach(([label, off, dst]) => {
+      const chip = document.createElement("span");
+      chip.className = "wl-tf-chip"; chip.textContent = label;
+      chip.addEventListener("click", () => {
+        el("brokerOffset").value = off;
+        el("brokerModeDst").checked = dst; el("brokerModeFixed").checked = !dst;
+      });
+      el("brokerPresets").appendChild(chip);
+    });
+    el("brokerSaveBtn").addEventListener("click", saveBrokerSettings);
+    updateTzChips(); updateTimePreview();
+  }
+
+  /* ============================================================
+     MODE: Lihat (bersih) · Normal · Backtest
+       - Lihat    : hanya melihat chart (tanpa Buy/Sell/Pending, akun, replay)
+       - Normal   : Buy/Sell/Pending pada data terbaru
+       - Backtest : replay + Buy/Sell/Pending; WAJIB akun agar hasil bisa disimpan
+     Normal & Backtest punya buku trading terpisah (saldo/posisi/pending/riwayat).
+     ============================================================ */
+  const MODE_INFO = {
+    view:     { badge:"",         title:"TAMPILAN BERSIH", sub:"Hanya melihat chart" },
+    normal:   { badge:"Normal",   title:"MODE NORMAL",     sub:"Buy · Sell · Pending pada data terbaru" },
+    backtest: { badge:"Backtest", title:"MODE BACKTEST",   sub:"Replay candle · hasil tersimpan ke akunmu" }
+  };
+  books.normal = { account, positions, pendingOrders, history };
+  books.backtest = { account:{ balance:10000 }, positions:[], pendingOrders:[], history:[] };
+  function stashBook(mode){ if (books[mode]) books[mode] = { account, positions, pendingOrders, history }; }
+  function swapBook(mode){ const b = books[mode]; account = b.account; positions = b.positions; pendingOrders = b.pendingOrders; history = b.history; }
+  function backtestHistory(){ return appMode === "backtest" ? history : books.backtest.history; }
+  function isLoggedIn(){ return !!(fbAuth && fbAuth.currentUser); }
+
+  function updateModeUI(){
+    const b = el("modeBtn");
+    b.classList.remove("mode-view", "mode-normal", "mode-backtest");
+    b.classList.add("mode-" + appMode);
+    const badge = el("modeBadge");
+    badge.textContent = MODE_INFO[appMode].badge;
+    badge.classList.toggle("hidden", appMode === "view");
+    b.title = appMode === "view" ? "Pilih mode: Backtest / Normal" : "Mode aktif: " + MODE_INFO[appMode].badge + " — klik untuk ganti";
+    el("btModeTag").textContent = appMode === "backtest" ? "REPLAY" : "NORMAL";
+  }
+  let fxTimer = null;
+  function playModeTransition(mode){
+    if (window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const fx = el("modeFx");
+    fx.className = "mode-fx mfx-" + mode;
+    el("modeFxTitle").textContent = MODE_INFO[mode].title;
+    el("modeFxSub").textContent = MODE_INFO[mode].sub;
+    void fx.offsetWidth;                       // restart animasi
+    fx.classList.add("play");
+    clearTimeout(fxTimer);
+    fxTimer = setTimeout(() => { fx.className = "mode-fx hidden"; }, 1300);
+  }
+  function openModeModal(){
+    el("modeStagePick").classList.remove("hidden");
+    el("modeStageLogin").classList.add("hidden");
+    ["modeCardBacktest","modeCardNormal"].forEach(id => el(id).classList.remove("mc-pulse"));
+    el("modeCardBacktest").classList.toggle("current", appMode === "backtest");
+    el("modeCardNormal").classList.toggle("current", appMode === "normal");
+    el("modeViewBtn").classList.toggle("hidden", appMode === "view");
+    el("modeModal").classList.remove("hidden");
+    document.querySelectorAll(".mode-card").forEach(c => { c.style.animation = "none"; void c.offsetWidth; c.style.animation = ""; });
+  }
+  function closeModeModal(keepPending){
+    el("modeModal").classList.add("hidden");
+    if (!keepPending) pendingBacktestAfterLogin = false;
+  }
+  function showModeLogin(note){
+    pendingBacktestAfterLogin = true;
+    el("modeStagePick").classList.add("hidden");
+    el("modeStageLogin").classList.remove("hidden");
+    const n = el("modeLoginNote");
+    n.textContent = note || "";
+    n.classList.toggle("hidden", !note);
+  }
+  function applyMode(next){
+    const prev = appMode;
+    if (prev === next) return;
+    if (prev === "backtest"){   // keluar dari backtest: akhiri replay di semua layar
+      screens.forEach(s => {
+        stopPlaying(s);
+        const d = s.symbol && library[s.symbol] && library[s.symbol][s.timeframe];
+        if (d){ resetReplayState(s); s.view.end = d.n - 1; }
+      });
+      setPickMode(false);
+    }
+    if (draftOrder){ draftOrder = null; updateDraftTicketLabel(); }
+    stashBook(prev);
+    appMode = next;
+    document.body.dataset.mode = next;
+    if (next !== "view") swapBook(next);
+    if (next === "view" && !el("wlPanelBacktest").classList.contains("hidden")) closeSidePanels();
+    updateModeUI();
+    const scr = getActiveScreen();
+    const hasChart = !!(scr && scr.symbol);
+    if (next === "backtest" && hasChart && !scr.replay.active) setPickMode(true);
+    playModeTransition(next);
+    refreshTradingUI(); updateReplayUI();
+    if (next !== "view" && !hasChart) toast("Pilih simbol & timeframe dulu (menu AL-HAZA → Data, atau Watchlist di kanan).");
+  }
+  function requestMode(next){
+    if (next === appMode){ closeModeModal(); return; }
+    if (next === "backtest" && !isLoggedIn()){
+      showModeLogin(fbAuth ? "" : "Layanan login tidak tersedia — periksa koneksi internet lalu muat ulang halaman.");
+      return;
+    }
+    const go = () => applyMode(next);
+    if (appMode === "backtest" && unsavedCount() > 0){ closeModeModal(); openExitSaveModal(go); return; }
+    closeModeModal();
+    go();
+  }
+  function onAuthChangedForMode(user){
+    if (user && pendingBacktestAfterLogin){
+      pendingBacktestAfterLogin = false;
+      closeModeModal();
+      toast("Berhasil masuk — membuka mode Backtest…");
+      applyMode("backtest");
+      return;
+    }
+    if (!user && appMode === "backtest"){
+      toast("Kamu keluar dari akun — mode Backtest ditutup.");
+      requestMode("view");
+    }
+  }
+  function initModes(){
+    el("modeBtn").addEventListener("click", openModeModal);
+    el("modeCta").addEventListener("click", openModeModal);
+    el("modeCloseBtn").addEventListener("click", () => closeModeModal());
+    el("modeModal").addEventListener("click", (e) => { if (e.target === el("modeModal")) closeModeModal(); });
+    [["modeCardBacktest","backtest"],["modeCardNormal","normal"]].forEach(([id, m]) => {
+      el(id).addEventListener("click", () => {
+        el(id).classList.add("mc-pulse");
+        setTimeout(() => requestMode(m), 170);
+      });
+    });
+    el("modeViewBtn").addEventListener("click", () => requestMode("view"));
+    el("modeLoginBtn").addEventListener("click", (e) => {
+      e.stopPropagation();                       // jangan sampai klik ini langsung menutup popover akun
+      closeModeModal(true);
+      closeAllPopovers();
+      el("authPopover").classList.remove("hidden");
+    });
+    el("modeLoginBackBtn").addEventListener("click", () => {
+      pendingBacktestAfterLogin = false;
+      el("modeStageLogin").classList.add("hidden");
+      el("modeStagePick").classList.remove("hidden");
+    });
+    updateModeUI();
+  }
+  // pintasan replay (hanya mode Backtest & fokus tidak di kolom isian / dialog terbuka)
+  window.addEventListener("keydown", (e) => {
+    if (appMode !== "backtest") return;
+    const tag = document.activeElement && document.activeElement.tagName;
+    if (["INPUT", "SELECT", "TEXTAREA", "BUTTON"].includes(tag)) return;
+    if (isMenuOpen() || !el("modeModal").classList.contains("hidden") || !el("exitSaveModal").classList.contains("hidden")) return;
+    if (e.code === "Space"){ e.preventDefault(); el("playBtn").click(); }
+    else if (e.key === "ArrowRight"){ e.preventDefault(); el("stepFwdBtn").click(); }
+    else if (e.key === "ArrowLeft"){ e.preventDefault(); el("stepBackBtn").click(); }
   });
-  document.addEventListener("click", (e) => {
-    const pop = el("settingsPopover");
-    if (pop.classList.contains("hidden")) return;
-    if (e.target.closest("#settingsPopover") || e.target.closest("#settingsToggleBtn")) return;
-    pop.classList.add("hidden");
-    el("settingsToggleBtn").classList.remove("active");
-  });
-  // Muat Folder Data / Sumber GitHub both close the settings popover once clicked, since
-  // they either open the OS file picker or the GitHub modal right after.
-  el("loadBtn").addEventListener("click", () => {
-    el("settingsPopover").classList.add("hidden");
-    el("settingsToggleBtn").classList.remove("active");
-  });
-  el("githubBtn").addEventListener("click", () => {
-    el("settingsPopover").classList.add("hidden");
-    el("settingsToggleBtn").classList.remove("active");
+  // panel replay yang sudah digeser jangan keluar layar saat jendela diubah ukurannya
+  window.addEventListener("resize", () => {
+    const p = el("replayFloat"), w = el("chartWrap");
+    if (p.classList.contains("hidden") || !p.style.left) return;
+    p.style.left = Math.max(4, Math.min(w.clientWidth - p.offsetWidth - 4, parseFloat(p.style.left) || 4)) + "px";
+    p.style.top = Math.max(4, Math.min(w.clientHeight - p.offsetHeight - 4, parseFloat(p.style.top) || 4)) + "px";
   });
 
   /* ---------- trade ticket / account UI ---------- */
@@ -892,7 +1265,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       return `<div class="rw-card">
         <span class="rw-badge ${p.type==='buy'?'buy':'sell'}">${p.type==='buy'?'BUY':'SELL'}</span>
         <div class="rw-mid">
-          <div class="rw-sym">${p.symbol}<span class="rw-tf">${p.timeframe} · ${p.slAtOpen!=null && p.tpAtOpen!=null ? (p.slAtOpen!=null&&p.pnl<=0?'SL':(p.tpAtOpen!=null&&p.pnl>0?'TP':'MANUAL')) : 'MANUAL'}</span></div>
+          <div class="rw-sym">${p.symbol}<span class="rw-tf">${p.timeframe} · ${p.closeReason||'MANUAL'}</span></div>
           <div class="rw-range">${dateTxt} · ${fmtPrice(p.openPrice,spec.digits)} → ${fmtPrice(p.closePrice,spec.digits)}</div>
         </div>
         <div class="rw-right">
@@ -913,6 +1286,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     if (clearBtn) clearBtn.addEventListener("click", () => {
       if (!confirm("Hapus semua riwayat trade?")) return;
       history.length = 0;
+      if (appMode === "backtest"){ cloudSessionDoc = null; decidedIds.clear(); }
       renderBacktestBody(); updateSummaryUI();
     });
   }
@@ -953,7 +1327,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
           const d = doc.data();
           const s = d.stats || {};
           const savedAt = d.savedAt && d.savedAt.toDate ? d.savedAt.toDate() : null;
-          const dateTxt = savedAt ? fmtDateFull(savedAt.getTime()) : "—";
+          const dateTxt = savedAt ? fmtDateFull(savedAt.getTime() / 1000) : "—";
           const totalR = typeof s.totalR === "number" ? s.totalR : 0;
           const rTxt = (totalR>=0?"+":"") + totalR.toFixed(2) + "R";
           const rCls = totalR >= 0 ? "pos" : "neg";
@@ -993,7 +1367,53 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     clearTimeout(btCloudStatus._t);
     btCloudStatus._t = setTimeout(() => box.classList.remove("show"), 4000);
   }
-  el("btSaveCloudBtn").addEventListener("click", (e) => {
+  /* ---------- simpan hasil backtest ke cloud (dipakai tombol "Simpan ke Cloud" & dialog keluar replay) ---------- */
+  const MAX_CLOUD_TRADES = 2000;     // jaga dokumen Firestore tetap jauh di bawah 1 MB
+  const decidedIds = new Set();      // id trade yang sudah disimpan / sengaja tidak disimpan
+  let cloudSessionDoc = null;        // {uid, id}: dokumen sesi ini; simpan berikutnya memperbarui dokumen yang sama
+  function unsavedCount(){ return backtestHistory().filter(p => !decidedIds.has(p.id)).length; }
+  function markHistoryDecided(){ backtestHistory().forEach(p => decidedIds.add(p.id)); }
+  function tradeToCloud(p){
+    return { symbol:p.symbol, timeframe:p.timeframe, type:p.type, volume:p.volume, openPrice:p.openPrice, closePrice:p.closePrice,
+      openTime:p.openTime, closeTime:p.closeTime, sl:p.slAtOpen ?? null, tp:p.tpAtOpen ?? null, pnl:p.pnl,
+      pointsMoved:p.pointsMoved ?? null, rMultiple:p.rMultiple ?? null, reason:p.closeReason || "MANUAL" };
+  }
+  // Firestore menolak undefined; angka tak hingga (mis. profit factor ∞) diganti null
+  function cleanForFirestore(v){
+    if (v === undefined) return null;
+    if (typeof v === "number") return isFinite(v) ? v : null;
+    if (Array.isArray(v)) return v.map(cleanForFirestore);
+    if (v && typeof v === "object"){ const o = {}; Object.keys(v).forEach(k => { o[k] = cleanForFirestore(v[k]); }); return o; }
+    return v;
+  }
+  async function saveBacktestToCloud(){
+    const user = fbAuth && fbAuth.currentUser;
+    if (!user) return { ok:false, message:"Kamu belum masuk." };
+    if (!fbDb) return { ok:false, message:"Cloud belum siap — cek koneksi internet." };
+    if (appMode !== "backtest") return { ok:false, message:"Simpan ke cloud hanya tersedia di mode Backtest." };
+    if (history.length === 0) return { ok:false, message:"Belum ada trade untuk disimpan." };
+    const scr = getActiveScreen();
+    const stats = computeStats();
+    const payload = Object.assign({ savedAt: firebase.firestore.FieldValue.serverTimestamp() }, cleanForFirestore({
+      symbol: (scr && scr.symbol) || "—", timeframe: (scr && scr.timeframe) || "—",
+      tradeCount: stats.n, balance: account.balance, stats,
+      trades: history.slice(-MAX_CLOUD_TRADES).map(tradeToCloud)
+    }));
+    try{
+      const col = fbDb.collection("users").doc(user.uid).collection("backtests");
+      if (cloudSessionDoc && cloudSessionDoc.uid === user.uid) await col.doc(cloudSessionDoc.id).set(payload);
+      else { const ref = await col.add(payload); cloudSessionDoc = { uid:user.uid, id:ref.id }; }
+      markHistoryDecided();
+      return { ok:true };
+    }catch(err){
+      return { ok:false, message: authTranslateError(err) };
+    }
+  }
+  window.addEventListener("beforeunload", (e) => {
+    if (unsavedCount() > 0){ e.preventDefault(); e.returnValue = ""; }
+  });
+
+  el("btSaveCloudBtn").addEventListener("click", async (e) => {
     e.stopPropagation();
     const user = fbAuth && fbAuth.currentUser;
     if (!user){
@@ -1001,27 +1421,18 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       el("authPopover").classList.remove("hidden");
       return;
     }
-    if (!fbDb){ btCloudStatus("Cloud belum siap — cek koneksi internet.", false); return; }
-    if (history.length === 0){ btCloudStatus("Belum ada trade untuk disimpan.", false); return; }
-    const scr = getActiveScreen();
-    const stats = computeStats();
     const btn = el("btSaveCloudBtn");
     btn.disabled = true;
-    fbDb.collection("users").doc(user.uid).collection("backtests").add({
-      savedAt: firebase.firestore.FieldValue.serverTimestamp(),
-      symbol: (scr && scr.symbol) || "—",
-      timeframe: (scr && scr.timeframe) || "—",
-      tradeCount: stats.n,
-      balance: account.balance,
-      stats: stats
-    }).then(() => {
+    const r = await saveBacktestToCloud();
+    btn.disabled = false;
+    if (r.ok){
       btCloudStatus("Tersimpan ke cloud.", true);
       btn.classList.add("saved");
       setTimeout(() => btn.classList.remove("saved"), 1500);
       if (currentBtTab === "cloud") renderCloudPanel();
-    }).catch(err => {
-      btCloudStatus("Gagal menyimpan: " + authTranslateError(err), false);
-    }).finally(() => { btn.disabled = false; });
+    } else {
+      btCloudStatus(r.message, false);
+    }
   });
 
   function renderBacktestBody(){
@@ -1244,104 +1655,12 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
 
   const BULAN_FULL_UPPER = ["JANUARI","FEBRUARI","MARET","APRIL","MEI","JUNI","JULI","AGUSTUS","SEPTEMBER","OKTOBER","NOVEMBER","DESEMBER"];
 
-  /* ---------- GitHub raw-content fallback (dipakai kalau fetch relatif "./" gagal,
-     misal file dibuka langsung dari komputer atau di-host di luar GitHub Pages) ---------- */
-  const GITHUB_KEY = "replayBacktestGithubSource";
-  function loadGithubSource(){
-    try{ return JSON.parse(localStorage.getItem(GITHUB_KEY) || "null"); }catch(err){ return null; }
-  }
-  function saveGithubSource(src){
-    try{ localStorage.setItem(GITHUB_KEY, JSON.stringify(src)); }catch(err){ /* ignore */ }
-  }
-  let githubSource = loadGithubSource();
-  function githubRawBase(src){
-    src = src || githubSource;
-    if (!src || !src.user || !src.repo) return null;
-    const branch = src.branch || "main";
-    return `https://raw.githubusercontent.com/${encodeURIComponent(src.user)}/${encodeURIComponent(src.repo)}/${encodeURIComponent(branch)}/`;
-  }
-  function updateGithubBtnState(){
-    el("githubBtn").classList.toggle("active", !!githubSource);
-    el("githubBtn").innerHTML = iconSvg("source") + " " + (githubSource ? githubSource.repo : "Sumber GitHub");
-  }
-
-  // Candidate base URLs to try, in priority order: same-origin first (works when this
-  // index.html is served via GitHub Pages or a local server from the same folder as the
-  // data), then the configured GitHub raw-content repo as a fallback.
-  function candidateBases(){
-    const bases = [];
-    if (location.protocol !== "file:") bases.push("./");
-    const ghBase = githubRawBase();
-    if (ghBase) bases.push(ghBase);
-    if (bases.length === 0) bases.push("./");
-    return bases;
-  }
-
-  // Figures out ONCE which base actually has data (instead of trying every base for every
-  // one of the ~300 file combinations, which would double every request).
+  // Data dibaca dari server lokal (backend/data lewat /_index.json), relatif terhadap halaman ini.
   async function resolveDataBase(){
-    const bases = candidateBases();
-    for (const base of bases){
-      const idx = await tryFetchJson(base + "_index.json");
-      if (Array.isArray(idx) && idx.length > 0) return { base, index: idx };
-    }
-    const probeSym = AUTO_SYMBOLS[0], probeTf = AUTO_TIMEFRAMES[0];
-    const probeFolder = `${probeSym}-${probeTf}`.toLowerCase();
-    const probeFile = `${probeSym}_${probeTf}_${BULAN_FULL_UPPER[AUTO_START.month-1]}_${AUTO_START.year}.json`;
-    for (const base of bases){
-      const probe = await tryFetchJson(`${base}${probeFolder}/${probeFile}`);
-      if (probe) return { base, index: null };
-    }
-    return { base: bases[0], index: null };
+    const base = "./";
+    const idx = await tryFetchJson(base + "_index.json");
+    return { base, index: Array.isArray(idx) ? idx : null };
   }
-
-  el("githubBtn").addEventListener("click", () => {
-    el("ghUser").value = githubSource ? githubSource.user : "";
-    el("ghRepo").value = githubSource ? githubSource.repo : "";
-    el("ghBranch").value = githubSource ? (githubSource.branch || "main") : "main";
-    el("ghStatus").className = "modal-status";
-    el("githubModal").classList.remove("hidden");
-  });
-  el("ghCancel").addEventListener("click", () => el("githubModal").classList.add("hidden"));
-  el("ghClear").addEventListener("click", () => {
-    githubSource = null;
-    saveGithubSource(null);
-    updateGithubBtnState();
-    el("githubModal").classList.add("hidden");
-    autoLoad();
-  });
-  el("ghSave").addEventListener("click", async () => {
-    const user = el("ghUser").value.trim();
-    const repo = el("ghRepo").value.trim();
-    const branch = el("ghBranch").value.trim() || "main";
-    if (!user || !repo){ alert("Isi username dan nama repo GitHub dulu."); return; }
-    const status = el("ghStatus");
-    status.className = "modal-status show loading";
-    status.textContent = "Mengecek repo…";
-    const testSrc = { user, repo, branch };
-    const base = githubRawBase(testSrc);
-    const testUrl = base + "_index.json";
-    let ok = await tryFetchJson(testUrl);
-    if (!ok){
-      // _index.json optional — also accept if the repo itself is reachable at all
-      const probeSym = AUTO_SYMBOLS[0], probeTf = AUTO_TIMEFRAMES[0];
-      const probeFolder = `${probeSym}-${probeTf}`.toLowerCase();
-      const probeFile = `${probeSym}_${probeTf}_${BULAN_FULL_UPPER[AUTO_START.month-1]}_${AUTO_START.year}.json`;
-      ok = await tryFetchJson(`${base}${probeFolder}/${probeFile}`);
-    }
-    githubSource = testSrc;
-    saveGithubSource(githubSource);
-    updateGithubBtnState();
-    if (ok){
-      status.className = "modal-status show ok";
-      status.textContent = "✓ Repo ditemukan, memuat data…";
-    } else {
-      status.className = "modal-status show err";
-      status.textContent = "Repo/branch tidak ditemukan atau bukan repo publik — sumber tetap disimpan, coba periksa nama repo & branch.";
-    }
-    setTimeout(() => { el("githubModal").classList.add("hidden"); }, ok ? 500 : 1800);
-    autoLoad();
-  });
 
   function buildMonthList(){
     const now = new Date();
@@ -1367,14 +1686,13 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   async function autoLoad(){
     el("loadingOverlay").classList.remove("hidden");
     el("loadingOverlay").textContent = "Mencoba memuat otomatis…";
-    updateGithubBtnState();
 
     const staging = {};
     let anyFound = false;
 
     const { base, index } = await resolveDataBase();
 
-    if (Array.isArray(index) && index.length > 0){
+    if (Array.isArray(index)){   // ada _index.json (mungkin kosong) -> tidak perlu menebak nama file
       let done = 0;
       for (const entry of index){
         const url = `${base}${entry.folder}/${entry.file}`;
@@ -1420,6 +1738,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     }
 
     if (anyFound){
+      const snap = snapshotScreens();
       for (const sym of Object.keys(staging)){
         for (const tf of Object.keys(staging[sym])){
           const merged = staging[sym][tf];
@@ -1435,30 +1754,31 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       renderWatchlist();
       const firstSymbol = Object.keys(library)[0];
       if (screens.length === 0) addScreen();
-      if (firstSymbol){
+      restoreScreens(snap);
+      const act = getActiveScreen();
+      if (firstSymbol && (!act || !act.symbol || !library[act.symbol])){
         const firstTf = TF_ORDER.find(tf => library[firstSymbol][tf]) || Object.keys(library[firstSymbol])[0];
         loadIntoActiveScreen(firstSymbol, firstTf);
+      } else {
+        renderTabs(); updateTopbarForActiveScreen(); refreshTradingUI();
       }
       el("emptyState").classList.add("hidden");
       el("loadingOverlay").classList.add("hidden");
     } else {
       el("loadingOverlay").classList.add("hidden");
       el("emptyState").classList.remove("hidden");
-      const ghHint = githubSource
-        ? `<br><br>Sumber GitHub kamu saat ini: <b>${githubSource.user}/${githubSource.repo}</b> (branch <b>${githubSource.branch||"main"}</b>) — kalau ini salah, buka ikon ⚙ Pengaturan di kiri atas lalu klik "Sumber GitHub" untuk memperbaikinya. Pastikan repo-nya publik.`
-        : `<br><br>Kalau data JSON kamu disimpan di repo GitHub (bukan di folder yang sama dengan index.html ini), buka ikon ⚙ <b>Pengaturan</b> di kiri atas topbar, klik <b>"Sumber GitHub"</b> dan isi username + nama repo-nya.`;
       el("emptyState").innerHTML = `
-        <div class="big">Auto-load tidak menemukan data</div>
+        <div class="big">Belum ada data candle</div>
         <div class="small">
-          Browser kamu kemungkinan memblokir akses file lokal langsung (umum terjadi di Chrome/Edge saat membuka file lewat <b>file://</b>).<br><br>
-          <b>Solusi 1 (paling gampang):</b> klik tombol di bawah, lalu pilih folder tempat index.html ini berada.<br><br>
-          <b>Solusi 2 (auto-load penuh):</b> jalankan lewat server lokal, buka terminal di folder ini lalu ketik:<br>
-          <code style="background:var(--panel-alt);padding:2px 6px;border-radius:4px;">python -m http.server 8000</code><br>
-          lalu buka <code style="background:var(--panel-alt);padding:2px 6px;border-radius:4px;">http://localhost:8000</code> di browser.
-          ${ghHint}
+          Buka menu <b>AL-HAZA → Data</b> untuk menarik data dari MetaTrader 5, atau muat folder data yang sudah ada.<br><br>
+          Kalau halaman ini dibuka lewat <b>file://</b>, jalankan <code>./start.sh</code> lalu buka alamat yang tampil di terminal.
         </div>
-        <button id="emptyLoadBtn2">${iconSvg("folder")} Muat Folder Data</button>
+        <div class="empty-actions">
+          <button id="emptyMenuBtn2">${iconSvg("menu")} Buka Menu Data</button>
+          <button id="emptyLoadBtn2">${iconSvg("folder")} Muat Folder Data</button>
+        </div>
       `;
+      document.getElementById("emptyMenuBtn2").addEventListener("click", () => openMenu("data"));
       document.getElementById("emptyLoadBtn2").addEventListener("click", () => el("folderInput").click());
     }
   }
@@ -1505,6 +1825,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     }
     if (gagal > 0) console.warn(`${gagal} file gagal dibaca, lihat console untuk detail.`);
 
+    const snap = snapshotScreens();
     el("loadingOverlay").textContent = "Menggabungkan & mengurutkan data…";
     await new Promise(r => setTimeout(r, 0));
     for (const sym of Object.keys(staging)){
@@ -1522,6 +1843,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
 
     el("loadingOverlay").classList.add("hidden");
     renderWatchlist();
+    restoreScreens(snap);
 
     if (screens.length === 0){
       const firstSymbol = Object.keys(library)[0];
@@ -1616,7 +1938,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       symbol: null,
       timeframe: null,
       view: { end: 0, count: 140 },
-      replay: { active:false, index:0, playing:false, timer:null }
+      replay: { active:false, index:0, playing:false, timer:null, sub:false, m1:-1, live:null }
     };
     screens.push(scr);
     activeScreenId = scr.id;
@@ -1682,14 +2004,15 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     let scr = getActiveScreen();
     if (!scr) scr = addScreen();
     if (!library[symbol] || !library[symbol][timeframe]) return;
+    const keepT = (scr.replay.active && scr.symbol === symbol) ? replayTimeOf(scr) : null;
     stopPlaying(scr);
     scr.symbol = symbol;
     scr.timeframe = timeframe;
     const n = library[symbol][timeframe].n;
     scr.view.end = n - 1;
     scr.view.count = Math.min(140, n);
-    scr.replay.active = false;
-    scr.replay.index = n - 1;
+    resetReplayState(scr);
+    if (keepT !== null) startReplayAtTime(scr, keepT, false);
     renderTabs();
     updateTopbarForActiveScreen();
     renderWatchlist();
@@ -1791,58 +2114,129 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
      di-cache di objek data (d.__ind), baru dihitung ulang kalau
      panjang datanya berubah (mis. reload folder data).
      ============================================================ */
-  function computeEMA(closes, period){
-    const n = closes.length, out = new Array(n).fill(NaN);
+  function clampNum(v, lo, hi, def){ v = parseFloat(v); return isFinite(v) ? Math.max(lo, Math.min(hi, v)) : def; }
+
+  const IND_SOURCES = [["close","Close"],["open","Open"],["high","High"],["low","Low"],["hl2","HL/2"],["hlc3","HLC/3"],["ohlc4","OHLC/4"]];
+  const IND_META = [
+    { key:"ema1", type:"ema", title:"EMA 1", minPeriod:1 },
+    { key:"ema2", type:"ema", title:"EMA 2", minPeriod:1 },
+    { key:"sma1", type:"sma", title:"SMA",   minPeriod:1 },
+    { key:"rsi",  type:"rsi", title:"RSI",   minPeriod:2 }
+  ];
+  const IND_OVERLAYS = [["ema1","ema"],["ema2","ema"],["sma1","sma"]];
+
+  function computeEMA(src, period){
+    const n = src.length, out = new Array(n).fill(NaN);
     if (n < period) return out;
     const k = 2 / (period + 1);
     let sum = 0;
-    for (let i=0;i<period;i++) sum += closes[i];
+    for (let i=0;i<period;i++) sum += src[i];
     let prev = sum / period;
     out[period-1] = prev;
-    for (let i=period;i<n;i++){ prev = closes[i]*k + prev*(1-k); out[i] = prev; }
+    for (let i=period;i<n;i++){ prev = src[i]*k + prev*(1-k); out[i] = prev; }
     return out;
   }
-  function computeSMA(closes, period){
-    const n = closes.length, out = new Array(n).fill(NaN);
+  function computeSMA(src, period){
+    const n = src.length, out = new Array(n).fill(NaN);
     let sum = 0;
     for (let i=0;i<n;i++){
-      sum += closes[i];
-      if (i >= period) sum -= closes[i-period];
+      sum += src[i];
+      if (i >= period) sum -= src[i-period];
       if (i >= period-1) out[i] = sum / period;
     }
     return out;
   }
-  function computeRSI(closes, period){
-    const n = closes.length, out = new Array(n).fill(NaN);
+  // RSI Wilder. Rata-rata gain/loss disimpan di out.ag / out.al agar nilai live candle terakhir bisa dihitung.
+  function computeRSI(src, period){
+    const n = src.length, out = new Array(n).fill(NaN);
+    out.ag = new Float64Array(n).fill(NaN); out.al = new Float64Array(n).fill(NaN);
     if (n < period + 1) return out;
     let gain = 0, loss = 0;
     for (let i=1;i<=period;i++){
-      const diff = closes[i] - closes[i-1];
+      const diff = src[i] - src[i-1];
       if (diff >= 0) gain += diff; else loss -= diff;
     }
     let avgGain = gain/period, avgLoss = loss/period;
+    out.ag[period] = avgGain; out.al[period] = avgLoss;
     out[period] = avgLoss === 0 ? 100 : 100 - (100/(1+avgGain/avgLoss));
     for (let i=period+1;i<n;i++){
-      const diff = closes[i] - closes[i-1];
+      const diff = src[i] - src[i-1];
       const g = diff > 0 ? diff : 0, l = diff < 0 ? -diff : 0;
       avgGain = (avgGain*(period-1) + g) / period;
       avgLoss = (avgLoss*(period-1) + l) / period;
+      out.ag[i] = avgGain; out.al[i] = avgLoss;
       out[i] = avgLoss === 0 ? 100 : 100 - (100/(1+avgGain/avgLoss));
     }
     return out;
   }
-  function getIndicatorSeries(d, key){
+
+  function getSourceSeries(d, name){
+    if (name === "open") return d.open;
+    if (name === "high") return d.high;
+    if (name === "low") return d.low;
+    if (name !== "hl2" && name !== "hlc3" && name !== "ohlc4") return d.close;
+    d.__src = d.__src || {};
+    let a = d.__src[name];
+    if (a && a.length === d.n) return a;
+    a = new Float64Array(d.n);
+    for (let i=0;i<d.n;i++){
+      a[i] = name === "hl2" ? (d.high[i] + d.low[i]) / 2
+           : name === "hlc3" ? (d.high[i] + d.low[i] + d.close[i]) / 3
+           : (d.open[i] + d.high[i] + d.low[i] + d.close[i]) / 4;
+    }
+    d.__src[name] = a;
+    return a;
+  }
+  // cache per dataset, kunci = tipe:periode:sumber; dihitung ulang hanya bila panjang data berubah
+  function getIndSeries(d, type, cfg){
     d.__ind = d.__ind || {};
-    if (d.__ind[key] && d.__ind[key].length === d.n) return d.__ind[key];
-    let arr;
-    if (key === "ema20") arr = computeEMA(d.close, 20);
-    else if (key === "ema50") arr = computeEMA(d.close, 50);
-    else if (key === "sma50") arr = computeSMA(d.close, 50);
-    else if (key === "rsi14") arr = computeRSI(d.close, 14);
+    const key = type + ":" + cfg.period + ":" + cfg.source;
+    const hit = d.__ind[key];
+    if (hit && hit.length === d.n) return hit;
+    if (Object.keys(d.__ind).length > 16) d.__ind = {};
+    const src = getSourceSeries(d, cfg.source);
+    const arr = type === "ema" ? computeEMA(src, cfg.period) : type === "sma" ? computeSMA(src, cfg.period) : computeRSI(src, cfg.period);
     d.__ind[key] = arr;
     return arr;
   }
-  function drawOverlayLine(series, color, start, end, startF, candleW, padL, priceToY){
+
+  function liveSrc(name, lv){
+    switch (name){
+      case "open": return lv.o;
+      case "high": return lv.h;
+      case "low": return lv.l;
+      case "hl2": return (lv.h + lv.l) / 2;
+      case "hlc3": return (lv.h + lv.l + lv.c) / 3;
+      case "ohlc4": return (lv.o + lv.h + lv.l + lv.c) / 4;
+      default: return lv.c;
+    }
+  }
+  // Nilai indikator untuk candle yang SEDANG terbentuk (mode sub-bar): hanya memakai candle sebelumnya + OHLC live.
+  function liveIndValue(d, type, cfg, lv){
+    const i = lv.i, p = cfg.period;
+    if (i < 1) return NaN;
+    const src = getSourceSeries(d, cfg.source), x = liveSrc(cfg.source, lv);
+    const ser = getIndSeries(d, type, cfg);
+    if (type === "ema"){
+      const prev = ser[i-1];
+      if (!isFinite(prev)) return NaN;
+      const k = 2 / (p + 1);
+      return x*k + prev*(1-k);
+    }
+    if (type === "sma"){
+      if (i < p - 1) return NaN;
+      let sum = x;
+      for (let j=i-p+1;j<i;j++) sum += src[j];
+      return sum / p;
+    }
+    if (!ser.ag || !isFinite(ser[i-1])) return NaN;
+    const diff = x - src[i-1];
+    const g = diff > 0 ? diff : 0, l = diff < 0 ? -diff : 0;
+    const ag = (ser.ag[i-1]*(p-1) + g) / p, al = (ser.al[i-1]*(p-1) + l) / p;
+    return al === 0 ? 100 : 100 - (100/(1+ag/al));
+  }
+
+  function drawOverlayLine(series, color, start, end, startF, candleW, padL, priceToY, liveIdx, liveVal){
     ctx.save();
     ctx.strokeStyle = color;
     ctx.lineWidth = 1.3;
@@ -1855,28 +2249,48 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       const y = priceToY(v);
       if (!started){ ctx.moveTo(x,y); started = true; } else ctx.lineTo(x,y);
     }
+    if (started && liveIdx >= 0 && isFinite(liveVal)) ctx.lineTo(padL + (liveIdx - startF + 0.5) * candleW, priceToY(liveVal));
     ctx.stroke();
     ctx.restore();
   }
-  function drawRsiPanel(series, start, end, startF, candleW, padL, w, padR, top, bottom){
+  function drawCrossMarkers(s1, s2, d, start, end, startF, candleW, padL, priceToY){
+    ctx.save();
+    for (let i=Math.max(1,start); i<=end; i++){
+      const a = s1[i], b = s2[i], a0 = s1[i-1], b0 = s2[i-1];
+      if (!isFinite(a) || !isFinite(b) || !isFinite(a0) || !isFinite(b0)) continue;
+      const up = a0 <= b0 && a > b, dn = a0 >= b0 && a < b;
+      if (!up && !dn) continue;
+      const x = padL + (i - startF + 0.5) * candleW;
+      ctx.fillStyle = up ? chartSettings.upColor : chartSettings.downColor;
+      ctx.beginPath();
+      if (up){ const y = priceToY(d.low[i]) + 10; ctx.moveTo(x,y-7); ctx.lineTo(x-5,y+2); ctx.lineTo(x+5,y+2); }
+      else { const y = priceToY(d.high[i]) - 10; ctx.moveTo(x,y+7); ctx.lineTo(x-5,y-2); ctx.lineTo(x+5,y-2); }
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+  }
+  function drawRsiPanel(series, cfg, start, end, startF, candleW, padL, w, padR, top, bottom, liveIdx, liveVal){
     const panelH = bottom - top;
     const valToY = (v) => top + (100 - v) / 100 * panelH;
+    const mono = getComputedStyle(document.documentElement).getPropertyValue("--mono");
     ctx.save();
     ctx.fillStyle = themeVar("--chart-panel-bg");
     ctx.fillRect(padL, top, w - padL - padR, panelH);
     ctx.strokeStyle = themeVar("--chart-grid");
     ctx.lineWidth = 1;
-    [30,50,70].forEach(lvl => {
+    ctx.font = "10px " + mono;
+    [cfg.oversold, 50, cfg.overbought].forEach(lvl => {
       const y = valToY(lvl);
       ctx.beginPath();
       ctx.setLineDash(lvl === 50 ? [] : [3,3]);
       ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      ctx.fillStyle = themeVar("--chart-axis");
+      ctx.fillText(String(lvl), w - padR + 8, y + 3);
     });
     ctx.setLineDash([]);
     ctx.fillStyle = themeVar("--chart-axis");
-    ctx.font = "10px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
-    ctx.fillText("RSI 14", padL + 4, top + 11);
-    ctx.strokeStyle = "#c98bff";
+    ctx.fillText("RSI " + cfg.period, padL + 4, top + 11);
+    ctx.strokeStyle = cfg.color;
     ctx.lineWidth = 1.4;
     ctx.beginPath();
     let started = false;
@@ -1887,6 +2301,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       const y = valToY(v);
       if (!started){ ctx.moveTo(x,y); started = true; } else ctx.lineTo(x,y);
     }
+    if (started && liveIdx >= 0 && isFinite(liveVal)) ctx.lineTo(padL + (liveIdx - startF + 0.5) * candleW, valToY(liveVal));
     ctx.stroke();
     ctx.restore();
   }
@@ -1902,7 +2317,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       return;
     }
     const padL = 8, padR = 68, padT = 16, padBBase = 26;
-    const rsiActive = !!indicatorSettings.rsi14;
+    const rsiActive = !!indicatorSettings.rsi.enabled;
     const rsiPanelH = 60, rsiGap = 10;
     const padB = padBBase + (rsiActive ? rsiPanelH + rsiGap : 0);
     const plotW = w - padL - padR;
@@ -1912,19 +2327,27 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     const { d, start, end, startF, candleW } = geo;
     if (end - start < 0) return;
     const spec = getSpec(scr.symbol);
+    // mode sub-bar: candle terakhir memakai OHLC hasil gabungan M1 yang sudah tampil (tanpa data masa depan)
+    const lv = subLive(scr);
+    const bO = (i) => (lv && lv.i === i) ? lv.o : d.open[i];
+    const bH = (i) => (lv && lv.i === i) ? lv.h : d.high[i];
+    const bL = (i) => (lv && lv.i === i) ? lv.l : d.low[i];
+    const bC = (i) => (lv && lv.i === i) ? lv.c : d.close[i];
+    const liveVisible = !!lv && end >= lv.i;
+    const indEnd = liveVisible ? end - 1 : end; // indikator tidak boleh memakai close candle yang belum selesai
 
     // price range: candles first...
     let lo = Infinity, hi = -Infinity;
     for (let i=start;i<=end;i++){
-      if (d.low[i] < lo) lo = d.low[i];
-      if (d.high[i] > hi) hi = d.high[i];
+      if (bL(i) < lo) lo = bL(i);
+      if (bH(i) > hi) hi = bH(i);
     }
     if (!isFinite(lo) || !isFinite(hi)) return;
 
     // ...then widen to always include open positions / SL / TP / pending orders for THIS
     // symbol+timeframe, so a trade line is never silently clipped off-canvas.
-    const relevantPositions = positions.filter(p => p.status === "open" && p.symbol === scr.symbol && p.timeframe === scr.timeframe);
-    const relevantPending = pendingOrders.filter(o => o.status === "pending" && o.symbol === scr.symbol && o.timeframe === scr.timeframe);
+    const relevantPositions = positions.filter(p => appMode !== "view" && p.status === "open" && p.symbol === scr.symbol);
+    const relevantPending = pendingOrders.filter(o => appMode !== "view" && o.status === "pending" && o.symbol === scr.symbol);
     relevantPositions.forEach(p => {
       lo = Math.min(lo, p.openPrice); hi = Math.max(hi, p.openPrice);
       if (p.sl != null){ lo = Math.min(lo, p.sl); hi = Math.max(hi, p.sl); }
@@ -1978,7 +2401,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       const fillPts = [];
       for (let i=start;i<=end;i++){
         const xCenter = padL + (i - startF + 0.5) * candleW;
-        const y = priceToY(d.close[i]);
+        const y = priceToY(bC(i));
         if (!started){ ctx.moveTo(xCenter,y); started = true; } else ctx.lineTo(xCenter,y);
         fillPts.push([xCenter,y]);
       }
@@ -2000,17 +2423,17 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       for (let i=start;i<=end;i++){
         const xCenter = padL + (i - startF + 0.5) * candleW;
         if (xCenter < -candleW || xCenter > w + candleW) continue;
-        const isUp = d.close[i] >= d.open[i];
+        const isUp = bC(i) >= bO(i);
         ctx.strokeStyle = isUp ? chartSettings.upColor : chartSettings.downColor;
         ctx.fillStyle = isUp ? chartSettings.upColor : chartSettings.downColor;
 
         ctx.beginPath();
-        ctx.moveTo(xCenter, priceToY(d.high[i]));
-        ctx.lineTo(xCenter, priceToY(d.low[i]));
+        ctx.moveTo(xCenter, priceToY(bH(i)));
+        ctx.lineTo(xCenter, priceToY(bL(i)));
         ctx.stroke();
 
-        const yOpen = priceToY(d.open[i]);
-        const yClose = priceToY(d.close[i]);
+        const yOpen = priceToY(bO(i));
+        const yClose = priceToY(bC(i));
         const bodyTop = Math.min(yOpen, yClose);
         const bodyH = Math.max(1, Math.abs(yClose - yOpen));
         const bw = Math.max(1, candleW * 0.62);
@@ -2018,23 +2441,34 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       }
     }
 
-    // indicator overlays (EMA/SMA on the price chart, RSI in its own strip below) —
-    // nonaktif secara default, hanya tergambar kalau diaktifkan lewat menu Indikator
-    if (indicatorSettings.ema20) drawOverlayLine(getIndicatorSeries(d,"ema20"), "#2ea9ff", start, end, startF, candleW, padL, priceToY);
-    if (indicatorSettings.ema50) drawOverlayLine(getIndicatorSeries(d,"ema50"), "#ff9f2e", start, end, startF, candleW, padL, priceToY);
-    if (indicatorSettings.sma50) drawOverlayLine(getIndicatorSeries(d,"sma50"), "#c98bff", start, end, startF, candleW, padL, priceToY);
+    // indikator: nonaktif default, tergambar hanya bila diaktifkan lewat menu Indikator.
+    // Mode sub-bar: titik terakhir dihitung dari OHLC live (tanpa close yang belum terjadi).
+    const liveVis = liveVisible ? lv : null;
+    IND_OVERLAYS.forEach(([key, type]) => {
+      const cfg = indicatorSettings[key];
+      if (!cfg.enabled) return;
+      drawOverlayLine(getIndSeries(d, type, cfg), cfg.color, start, indEnd, startF, candleW, padL, priceToY,
+        liveVis ? liveVis.i : -1, liveVis ? liveIndValue(d, type, cfg, liveVis) : NaN);
+    });
+    if (indicatorSettings.crossEma && indicatorSettings.ema1.enabled && indicatorSettings.ema2.enabled){
+      drawCrossMarkers(getIndSeries(d, "ema", indicatorSettings.ema1), getIndSeries(d, "ema", indicatorSettings.ema2),
+        d, start, indEnd, startF, candleW, padL, priceToY);
+    }
     if (rsiActive){
+      const cfg = indicatorSettings.rsi;
       const rsiTop = h - padBBase - rsiPanelH;
       const rsiBottom = h - padBBase - 2;
-      drawRsiPanel(getIndicatorSeries(d,"rsi14"), start, end, startF, candleW, padL, w, padR, rsiTop, rsiBottom);
+      drawRsiPanel(getIndSeries(d, "rsi", cfg), cfg, start, indEnd, startF, candleW, padL, w, padR, rsiTop, rsiBottom,
+        liveVis ? liveVis.i : -1, liveVis ? liveIndValue(d, "rsi", cfg, liveVis) : NaN);
     }
 
     // live "current price" line — dashed, spans the chart, with a highlighted axis tag
     // (mirrors the last visible close on this screen; matches typical live platforms)
     const lastCloseIdx = geo.lastIdx;
     if (lastCloseIdx >= start - 1 && lastCloseIdx <= end + 1){
-      const curPrice = d.close[Math.min(lastCloseIdx, d.n-1)];
-      const curColor = d.close[lastCloseIdx] >= (d.open[lastCloseIdx] ?? d.close[lastCloseIdx]) ? chartSettings.upColor : chartSettings.downColor;
+      const li = Math.min(lastCloseIdx, d.n - 1);
+      const curPrice = bC(li);
+      const curColor = bC(li) >= bO(li) ? chartSettings.upColor : chartSettings.downColor;
       const y = priceToY(curPrice);
       ctx.save();
       ctx.strokeStyle = curColor;
@@ -2057,8 +2491,11 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     drawUserDrawings(priceToY, w, h, padL, padR, padT, padB);
 
     // open positions / pending orders belonging to this symbol+timeframe
-    drawTradingLines(scr, priceToY, w, h, padL, padR, spec, start, end, startF, candleW);
-    drawDraftOrder(scr, priceToY, w, h, padL, padR, padT, padB, spec);
+    if (appMode !== "view"){   // tampilan bersih: tanpa garis posisi/order/draft
+      drawTradingLines(scr, priceToY, w, h, padL, padR, spec, start, end, startF, candleW);
+      if (showTrails) drawTradeTrails(scr, d, start, end, startF, candleW, padL, priceToY);
+      drawDraftOrder(scr, priceToY, w, h, padL, padR, padT, padB, spec);
+    }
 
     // crosshair + hover readout
     if (chartSettings.showCrosshair && hoverIndex !== null && hoverIndex >= start && hoverIndex <= end){
@@ -2070,7 +2507,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
         ctx.beginPath(); ctx.moveTo(padL,hoverPriceY); ctx.lineTo(w-padR,hoverPriceY); ctx.stroke();
       }
       ctx.setLineDash([]);
-      updateOhlcReadout(d, hoverIndex, spec);
+      updateOhlcReadout(d, hoverIndex, spec, lv);
 
       // crosshair price tag on the axis (TradingView-style grey pill following the cursor)
       if (hoverPriceY !== null){
@@ -2089,7 +2526,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
         }
       }
     } else {
-      updateOhlcReadout(d, end, spec);
+      updateOhlcReadout(d, end, spec, lv);
     }
 
     // x-axis time labels (a handful, evenly spaced)
@@ -2098,18 +2535,20 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     for (let k=0;k<labelCount;k++){
       const idx = start + Math.floor((end-start) * k/(labelCount-1 || 1));
       const x = padL + (idx - startF + 0.5) * candleW;
-      ctx.fillText(fmtDateShort(d.time[idx]), Math.min(Math.max(x-26,padL), w-padR-60), h-8);
+      ctx.fillText(fmtAxisTime(d.time[idx], scr.timeframe), Math.min(Math.max(x-26,padL), w-padR-70), h-8);
     }
   }
 
   function drawTradingLines(scr, priceToY, w, h, padL, padR, spec, start, end, startF, candleW){
     if (!scr || !scr.symbol) return;
-    const relevantPositions = positions.filter(p => p.status === "open" && p.symbol === scr.symbol && p.timeframe === scr.timeframe);
-    const relevantPending = pendingOrders.filter(o => o.status === "pending" && o.symbol === scr.symbol && o.timeframe === scr.timeframe);
+    const relevantPositions = positions.filter(p => appMode !== "view" && p.status === "open" && p.symbol === scr.symbol);
+    const relevantPending = pendingOrders.filter(o => appMode !== "view" && o.status === "pending" && o.symbol === scr.symbol);
     if (relevantPositions.length === 0 && relevantPending.length === 0) return;
 
     const now = performance.now();
     const xForIndex = (idx) => padL + (Math.max(start, Math.min(end, idx)) - startF + 0.5) * candleW;
+    const dTf = library[scr.symbol][scr.timeframe];
+    const idxOf = (t) => Math.max(0, upperBound(dTf.time, t, 0, dTf.n) - 1);
 
     function drawLine(fromX, price, color, dashed, label, hitId, hitType, bold){
       const y = priceToY(price);
@@ -2166,7 +2605,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
 
     relevantPositions.forEach(p => {
       const color = p.type === "buy" ? chartSettings.upColor : chartSettings.downColor;
-      const entryX = xForIndex(p.openIndex);
+      const entryX = xForIndex(idxOf(p.openTime));
       const entryY = priceToY(p.openPrice);
       const pnl = calcPnL(p, priceForPosition(p));
       const pnlTxt = (pnl >= 0 ? "+$" : "-$") + Math.abs(pnl).toFixed(2);
@@ -2181,6 +2620,26 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       drawLine(padL, o.price, themeVar("--amber") || "#ffb020", true, `${o.type.toUpperCase().replace("_"," ")} ${o.volume.toFixed(2)}`, o.id, "cancel-pending", false);
       pendingLineZones.push({ y: priceToY(o.price), id: o.id });
     });
+  }
+
+  // Jejak trade yang sudah selesai (entry -> exit); hanya yang sudah "terjadi" menurut jam replay layar ini.
+  function drawTradeTrails(scr, d, start, end, startF, candleW, padL, priceToY){
+    const now = replayTimeOf(scr);
+    const idxOf = (t) => Math.max(0, upperBound(d.time, t, 0, d.n) - 1);
+    ctx.save();
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([4,3]);
+    history.forEach(p => {
+      if (p.symbol !== scr.symbol || p.closeTime == null || (now != null && p.closeTime > now)) return;
+      const i1 = idxOf(p.openTime), i2 = idxOf(p.closeTime);
+      if (i2 < start || i1 > end) return;
+      const x1 = padL + (i1 - startF + 0.5) * candleW, x2 = padL + (i2 - startF + 0.5) * candleW;
+      const y2 = priceToY(p.closePrice);
+      ctx.strokeStyle = ctx.fillStyle = p.pnl >= 0 ? chartSettings.upColor : chartSettings.downColor;
+      ctx.beginPath(); ctx.moveTo(x1, priceToY(p.openPrice)); ctx.lineTo(x2, y2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x2, y2, 2.5, 0, Math.PI*2); ctx.fill();
+    });
+    ctx.restore();
   }
 
   // Draws the (unconfirmed) draft order preview: entry line + draggable SL/TP lines,
@@ -2252,14 +2711,17 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     bar.style.transform = "none";
   }
 
-  function updateOhlcReadout(d, idx, spec){
+  function updateOhlcReadout(d, idx, spec, lv){
     if (idx === undefined || idx < 0 || idx >= d.n) return;
-    el("ohO").textContent = fmtPrice(d.open[idx], spec.digits);
-    el("ohH").textContent = fmtPrice(d.high[idx], spec.digits);
-    el("ohL").textContent = fmtPrice(d.low[idx], spec.digits);
-    el("ohC").textContent = fmtPrice(d.close[idx], spec.digits);
-    const chg = d.close[idx] - d.open[idx];
-    const pct = d.open[idx] !== 0 ? (chg / d.open[idx] * 100) : 0;
+    const live = lv && lv.i === idx;
+    const o = live ? lv.o : d.open[idx], h = live ? lv.h : d.high[idx];
+    const l = live ? lv.l : d.low[idx], c = live ? lv.c : d.close[idx];
+    el("ohO").textContent = fmtPrice(o, spec.digits);
+    el("ohH").textContent = fmtPrice(h, spec.digits);
+    el("ohL").textContent = fmtPrice(l, spec.digits);
+    el("ohC").textContent = fmtPrice(c, spec.digits);
+    const chg = c - o;
+    const pct = o !== 0 ? (chg / o * 100) : 0;
     const chgEl = el("ohChg");
     chgEl.textContent = (chg>=0?"+":"") + fmtPrice(chg, spec.digits) + " (" + (pct>=0?"+":"") + pct.toFixed(2) + "%)";
     chgEl.className = chg >= 0 ? "chg-up" : "chg-down";
@@ -2289,10 +2751,66 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   /* ============================================================
      DRAWING TOOLS (trend line / horizontal line / rectangle)
      ============================================================ */
+  // Gambar disimpan per SIMBOL dan berjangkar WAKTU (bukan indeks candle), sehingga tetap di tempat yang benar
+  // saat timeframe diganti atau data dimuat ulang, dan ikut tersimpan di browser.
   function getDrawings(){
-    if (!activeScreenId) return [];
-    if (!drawings[activeScreenId]) drawings[activeScreenId] = [];
-    return drawings[activeScreenId];
+    const scr = getActiveScreen();
+    if (!scr || !scr.symbol) return [];
+    return drawings[scr.symbol] || (drawings[scr.symbol] = []);
+  }
+  function clearActiveDrawings(){
+    const scr = getActiveScreen();
+    if (scr && scr.symbol) drawings[scr.symbol] = [];
+  }
+  function curData(){
+    const scr = getActiveScreen();
+    return scr && scr.symbol && library[scr.symbol] ? library[scr.symbol][scr.timeframe] || null : null;
+  }
+  function idxToTime(d, f){
+    const n = d.n;
+    if (n === 0) return 0;
+    if (n === 1) return d.time[0];
+    if (f <= 0) return d.time[0] + f * (d.time[1] - d.time[0]);
+    if (f >= n - 1) return d.time[n-1] + (f - (n - 1)) * (d.time[n-1] - d.time[n-2]);
+    const i = Math.floor(f);
+    return d.time[i] + (f - i) * (d.time[i+1] - d.time[i]);
+  }
+  function timeToIdx(d, t){
+    const n = d.n;
+    if (n <= 1) return 0;
+    if (t <= d.time[0]) return (t - d.time[0]) / (d.time[1] - d.time[0]);
+    if (t >= d.time[n-1]) return (n - 1) + (t - d.time[n-1]) / (d.time[n-1] - d.time[n-2]);
+    const i = upperBound(d.time, t, 0, n) - 1, span = d.time[i+1] - d.time[i];
+    return i + (span > 0 ? (t - d.time[i]) / span : 0);
+  }
+  function xToTime(x){
+    const d = curData(), f = xToIdxF(x);
+    return d && f !== null ? idxToTime(d, f) : null;
+  }
+  const DRAW_KEY = "alhaza_drawings_v1";
+  const DRAW_TYPES = ["trend","hline","rect","fib","ray","extended"];
+  let lastDrawSave = "";
+  function validDrawing(dr){
+    const ok = (p) => p && isFinite(p.t) && isFinite(p.price);
+    return !!(dr && typeof dr.id === "number" && DRAW_TYPES.includes(dr.type) && ok(dr.p1) && ok(dr.p2));
+  }
+  function loadDrawings(){
+    try{
+      const raw = JSON.parse(localStorage.getItem(DRAW_KEY) || "null");
+      if (!raw || raw.v !== 1 || !raw.items) return;
+      Object.keys(raw.items).forEach(sym => {
+        if (!Array.isArray(raw.items[sym])) return;
+        drawings[sym] = raw.items[sym].filter(validDrawing);
+        drawings[sym].forEach(dr => { if (dr.id >= nextDrawingId) nextDrawingId = dr.id + 1; });
+      });
+      lastDrawSave = JSON.stringify({ v:1, items: drawings });
+    }catch(err){ /* data rusak: abaikan */ }
+  }
+  function saveDrawingsIfChanged(){
+    const json = JSON.stringify({ v:1, items: drawings });
+    if (json === lastDrawSave) return;
+    lastDrawSave = json;
+    try{ localStorage.setItem(DRAW_KEY, json); }catch(err){ /* penyimpanan penuh / diblokir */ }
   }
   function setDrawTool(tool){
     drawTool = tool;
@@ -2323,7 +2841,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     const pop = el("clearPopover");
     const willOpen = pop.classList.contains("hidden");
     if (willOpen){
-      const hasIndicator = Object.values(indicatorSettings).some(Boolean);
+      const hasIndicator = anyIndicatorOn();
       const hasDrawings = !!(activeScreenId && getDrawings().length);
       el("clearIndicatorBtn").disabled = !hasIndicator;
       el("clearAllDrawingsBtn").disabled = !hasDrawings;
@@ -2341,8 +2859,9 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   });
   el("clearIndicatorBtn").addEventListener("click", () => {
     if (el("clearIndicatorBtn").disabled) return;
-    indicatorSettings = { ema20:false, ema50:false, sma50:false, rsi14:false };
-    ["indEma20Chk","indEma50Chk","indSma50Chk","indRsi14Chk"].forEach(id => { el(id).checked = false; });
+    IND_META.forEach(m => { indicatorSettings[m.key].enabled = false; });
+    indicatorSettings.crossEma = false;
+    renderIndicatorPanel();
     updateIndicatorButtonState();
     requestDraw();
     el("clearPopover").classList.add("hidden");
@@ -2351,41 +2870,102 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   el("clearAllDrawingsBtn").addEventListener("click", () => {
     if (el("clearAllDrawingsBtn").disabled) return;
     if (!activeScreenId || !getDrawings().length) return;
-    drawings[activeScreenId] = [];
+    clearActiveDrawings();
     selectedDrawingId = null;
     requestDraw();
     el("clearPopover").classList.add("hidden");
     el("clearDrawBtn").classList.remove("active");
   });
 
-  /* ---------- indicator popover (RSI / EMA / SMA — nonaktif sampai dicentang) ---------- */
+  /* ---------- indicator popover: parameter per indikator (periode, sumber harga, warna, level RSI, crossover) ---------- */
+  const IND_KEY = "alhaza_indicators_v1";
+  function anyIndicatorOn(){ return IND_META.some(m => indicatorSettings[m.key].enabled); }
   function updateIndicatorButtonState(){
-    const any = Object.values(indicatorSettings).some(Boolean);
-    el("indicatorToggleBtn").classList.toggle("active", any);
+    el("indicatorToggleBtn").classList.toggle("active", anyIndicatorOn());
   }
-  el("indicatorToggleBtn").addEventListener("click", (e) => {
-    e.stopPropagation();
-    const pop = el("indicatorPopover");
-    closeAllPopovers("indicatorPopover");
-    pop.classList.toggle("hidden");
-  });
-  document.addEventListener("click", (e) => {
-    const pop = el("indicatorPopover");
-    if (pop.classList.contains("hidden")) return;
-    if (e.target.closest("#indicatorPopover") || e.target.closest("#indicatorToggleBtn")) return;
-    pop.classList.add("hidden");
-  });
-  function wireIndicatorChk(id, key){
-    el(id).addEventListener("change", () => {
-      indicatorSettings[key] = el(id).checked;
-      updateIndicatorButtonState();
-      requestDraw();
+  function saveIndicatorParams(){
+    const out = {};
+    IND_META.forEach(m => { const c = Object.assign({}, indicatorSettings[m.key]); delete c.enabled; out[m.key] = c; });
+    try{ localStorage.setItem(IND_KEY, JSON.stringify(out)); }catch(err){ /* ignore */ }
+  }
+  function loadIndicatorParams(){
+    let raw = null;
+    try{ raw = JSON.parse(localStorage.getItem(IND_KEY) || "null"); }catch(err){ /* ignore */ }
+    if (!raw) return;
+    IND_META.forEach(m => {
+      const r = raw[m.key], c = indicatorSettings[m.key];
+      if (!r) return;
+      c.period = Math.round(clampNum(r.period, m.minPeriod, 500, c.period));
+      if (IND_SOURCES.some(s => s[0] === r.source)) c.source = r.source;
+      if (typeof r.color === "string" && /^#[0-9a-f]{6}$/i.test(r.color)) c.color = r.color;
+      if (m.type === "rsi"){
+        const ob = Math.round(clampNum(r.overbought, 2, 99, c.overbought));
+        const os = Math.round(clampNum(r.oversold, 1, 98, c.oversold));
+        if (os < ob){ c.overbought = ob; c.oversold = os; }
+      }
     });
   }
-  wireIndicatorChk("indEma20Chk", "ema20");
-  wireIndicatorChk("indEma50Chk", "ema50");
-  wireIndicatorChk("indSma50Chk", "sma50");
-  wireIndicatorChk("indRsi14Chk", "rsi14");
+  function indChanged(){ saveIndicatorParams(); updateIndicatorButtonState(); requestDraw(); }
+
+  function renderIndicatorPanel(){
+    const wrap = el("indList");
+    wrap.innerHTML = IND_META.map(m => {
+      const c = indicatorSettings[m.key];
+      const srcOpts = IND_SOURCES.map(([v, l]) => `<option value="${v}"${c.source === v ? " selected" : ""}>${l}</option>`).join("");
+      const rsiExtra = m.type === "rsi"
+        ? `<label class="ind-f"><span>Jenuh beli</span><input type="number" class="ind-ob" min="2" max="99" step="1" value="${c.overbought}"></label>
+           <label class="ind-f"><span>Jenuh jual</span><input type="number" class="ind-os" min="1" max="98" step="1" value="${c.oversold}"></label>` : "";
+      return `<div class="ind-block" data-ind="${m.key}">
+        <label class="chk-row"><input type="checkbox" class="ind-en"${c.enabled ? " checked" : ""}> <span>${m.title}</span></label>
+        <div class="ind-params">
+          <label class="ind-f"><span>Periode</span><input type="number" class="ind-period" min="${m.minPeriod}" max="500" step="1" value="${c.period}"></label>
+          <label class="ind-f"><span>Sumber</span><select class="ind-src">${srcOpts}</select></label>
+          ${rsiExtra}
+          <label class="ind-f"><span>Warna</span><input type="color" class="ind-color" value="${c.color}"></label>
+        </div></div>`;
+    }).join("");
+    el("indCrossChk").checked = !!indicatorSettings.crossEma;
+    wrap.querySelectorAll(".ind-block").forEach(box => {
+      const m = IND_META.find(x => x.key === box.dataset.ind), c = indicatorSettings[m.key];
+      box.querySelector(".ind-en").addEventListener("change", (e) => { c.enabled = e.target.checked; indChanged(); });
+      box.querySelector(".ind-period").addEventListener("change", (e) => {
+        c.period = Math.round(clampNum(e.target.value, m.minPeriod, 500, c.period));
+        e.target.value = c.period; indChanged();
+      });
+      box.querySelector(".ind-src").addEventListener("change", (e) => { c.source = e.target.value; indChanged(); });
+      box.querySelector(".ind-color").addEventListener("input", (e) => { c.color = e.target.value; indChanged(); });
+      const ob = box.querySelector(".ind-ob"), os = box.querySelector(".ind-os");
+      if (ob && os){
+        ob.addEventListener("change", () => {
+          const v = Math.round(clampNum(ob.value, 2, 99, c.overbought));
+          if (v <= c.oversold) toast("Jenuh beli harus lebih besar dari jenuh jual."); else c.overbought = v;
+          ob.value = c.overbought; indChanged();
+        });
+        os.addEventListener("change", () => {
+          const v = Math.round(clampNum(os.value, 1, 98, c.oversold));
+          if (v >= c.overbought) toast("Jenuh jual harus lebih kecil dari jenuh beli."); else c.oversold = v;
+          os.value = c.oversold; indChanged();
+        });
+      }
+    });
+  }
+  function initIndicators(){
+    loadIndicatorParams();
+    renderIndicatorPanel();
+    el("indCrossChk").addEventListener("change", () => { indicatorSettings.crossEma = el("indCrossChk").checked; indChanged(); });
+    el("indicatorToggleBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      const pop = el("indicatorPopover");
+      closeAllPopovers("indicatorPopover");
+      pop.classList.toggle("hidden");
+    });
+    document.addEventListener("click", (e) => {
+      const pop = el("indicatorPopover");
+      if (pop.classList.contains("hidden")) return;
+      if (e.target.closest("#indicatorPopover") || e.target.closest("#indicatorToggleBtn")) return;
+      pop.classList.add("hidden");
+    });
+  }
   el("chartTypeBtn").addEventListener("click", () => {
     chartType = chartType === "candle" ? "line" : "candle";
     el("chartTypeBtn").classList.toggle("active", chartType === "line");
@@ -2429,7 +3009,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     sep.classList.remove("hidden");
     const isFib = target.type === "fib";
     const isRect = target.type === "rect";
-    const typeLabel = isFib ? "Fibonacci" : isRect ? "Kotak" : target.type === "hline" ? "Garis Horizontal" : "Trend Line";
+    const typeLabel = DRAW_LABELS[target.type] || "Trend Line";
     el("ctxDrawStyleTitle").textContent = "Gaya Gambar — " + typeLabel;
 
     el("ctxDrawColorRow").classList.toggle("hidden", isFib);
@@ -2512,7 +3092,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
      i.e. the style used for the NEXT drawing of that type. Existing drawings
      are untouched; right-click still edits those one at a time. */
   function toolStyleTypeLabel(type){
-    return type === "fib" ? "Fibonacci" : type === "rect" ? "Kotak" : type === "hline" ? "Garis Horizontal" : "Trend Line";
+    return DRAW_LABELS[type] || "Trend Line";
   }
   function renderToolStyleFibLevels(target){
     if (!target.levels) target.levels = defaultFibLevels();
@@ -2715,7 +3295,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   });
   el("ctxClearDrawings").addEventListener("click", () => {
     if (activeScreenId && getDrawings().length && confirm("Hapus semua gambar di chart ini?")){
-      drawings[activeScreenId] = [];
+      clearActiveDrawings();
       selectedDrawingId = null;
       requestDraw();
     }
@@ -2725,6 +3305,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   const FIB_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
   const FIB_COLORS = ["#787b86","#f23645","#ff9800","#4caf50","#089981","#2962ff","#787b86"];
   const DRAW_DEFAULT_COLOR = "#4f8cff";
+  const DRAW_LABELS = { trend:"Trend Line", hline:"Garis Horizontal", rect:"Kotak", fib:"Fibonacci", ray:"Ray", extended:"Garis Extended" };
 
   function defaultFibLevels(){
     return FIB_LEVELS.map((v,i) => ({ value: v, color: FIB_COLORS[i % FIB_COLORS.length], enabled: true }));
@@ -2734,7 +3315,9 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       fib:   { color: DRAW_DEFAULT_COLOR, width: 1.4, levels: defaultFibLevels(), extend:false, fill:true, showLabels:true },
       rect:  { color: DRAW_DEFAULT_COLOR, width: 1.4, dashed:false, fill:true, fillColor: DRAW_DEFAULT_COLOR },
       hline: { color: DRAW_DEFAULT_COLOR, width: 1.4, dashed:true },
-      trend: { color: DRAW_DEFAULT_COLOR, width: 1.4, dashed:false }
+      trend: { color: DRAW_DEFAULT_COLOR, width: 1.4, dashed:false },
+      ray: { color: DRAW_DEFAULT_COLOR, width: 1.4, dashed:false },
+      extended: { color: DRAW_DEFAULT_COLOR, width: 1.4, dashed:false }
     };
   }
   /* ---------- per-tool default style, editable from the toolbar's "Atur Gaya
@@ -2749,7 +3332,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       const raw = localStorage.getItem(TOOL_DEFAULTS_KEY);
       if (raw){
         const parsed = JSON.parse(raw);
-        ["fib","rect","hline","trend"].forEach(type => {
+        ["fib","rect","hline","trend","ray","extended"].forEach(type => {
           if (parsed && parsed[type]) base[type] = Object.assign(base[type], parsed[type]);
         });
         if (parsed && parsed.fib && Array.isArray(parsed.fib.levels) && parsed.fib.levels.length){
@@ -2781,6 +3364,8 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   function drawUserDrawings(priceToY, w, h, padL, padR, padT, padB){
     drawingHitboxes = [];
     if (drawingsHidden) return;
+    const dCur = curData();
+    if (!dCur) return;
     const list = getDrawings();
     const items = activeDrawingDraft ? [...list, activeDrawingDraft] : list;
     const scrForSpec = getActiveScreen();
@@ -2790,10 +3375,11 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       const color = dr.color || DRAW_DEFAULT_COLOR;
       const width = dr.width || 1.4;
       const dashed = dr.dashed !== undefined ? dr.dashed : (dr.type === "hline");
-      const x1 = idxToXPx(dr.p1.idx), y1 = priceToY(dr.p1.price);
+      const x1 = idxToXPx(timeToIdx(dCur, dr.p1.t)), y1 = priceToY(dr.p1.price);
       let x2, y2;
       if (dr.type === "hline"){ x2 = w - padR; y2 = y1; }
-      else { x2 = idxToXPx(dr.p2.idx); y2 = priceToY(dr.p2.price); }
+      else { x2 = idxToXPx(timeToIdx(dCur, dr.p2.t)); y2 = priceToY(dr.p2.price); }
+      let hb = [x1, y1, x2, y2]; // ujung garis untuk hit-test (Ray/Extended diperpanjang sampai tepi chart)
 
       ctx.save();
       ctx.strokeStyle = isSelected ? "#ffb020" : color;
@@ -2837,6 +3423,19 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
           ctx.fillStyle = "rgba(79,140,255,.05)";
           ctx.fillRect(fx1raw, yTop, fx2raw-fx1raw, yBot-yTop);
         }
+      } else if (dr.type === "ray" || dr.type === "extended"){
+        let ax = x1, ay = y1, bx = x2, by = y2;
+        const dx = x2 - x1;
+        if (dx !== 0){
+          const m = (y2 - y1) / dx, xl = padL, xr = w - padR;
+          const yAt = (x) => y1 + m * (x - x1);
+          if (dr.type === "extended"){ ax = xl; ay = yAt(xl); bx = xr; by = yAt(xr); }
+          else { bx = dx > 0 ? xr : xl; by = yAt(bx); }
+        }
+        hb = [ax, ay, bx, by];
+        if (dashed) ctx.setLineDash([6,4]);
+        ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+        ctx.setLineDash([]);
       } else { // trend
         if (dashed) ctx.setLineDash([6,4]);
         ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
@@ -2851,7 +3450,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
         } else if (dr.type === "hline"){
           drawingHitboxes.push({ id:dr.id, kind:"body-hline", y: y1, x1: padL, x2: x2 });
         } else {
-          drawingHitboxes.push({ id:dr.id, kind:"body-line", x1,y1,x2,y2 });
+          drawingHitboxes.push({ id:dr.id, kind:"body-line", x1:hb[0], y1:hb[1], x2:hb[2], y2:hb[3] });
         }
         if (isSelected){
           [["p1",x1,y1]].concat(dr.type==="hline" ? [] : [["p2",x2,y2]]).forEach(([handle,hx,hy]) => {
@@ -2926,27 +3525,27 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
 
     if (activeDrawingDraft){
       const price = yToPrice(my);
-      const fidx = xToIdxF(mxNow);
-      if (price !== null && fidx !== null) activeDrawingDraft.p2 = { idx: fidx, price };
+      const ft = xToTime(mxNow);
+      if (price !== null && ft !== null) activeDrawingDraft.p2 = { t: ft, price };
       requestDraw();
       return;
     }
 
     if (drawingDragState){
       const price = yToPrice(my);
-      const fidx = xToIdxF(mxNow);
+      const ft = xToTime(mxNow);
       const dr = getDrawings().find(z => z.id === drawingDragState.id);
-      if (dr && price !== null && fidx !== null){
+      if (dr && price !== null && ft !== null){
         if (drawingDragState.mode === "handle"){
-          dr[drawingDragState.handle] = { idx: fidx, price };
+          dr[drawingDragState.handle] = { t: ft, price };
         } else if (drawingDragState.mode === "move"){
           const startPrice = yToPrice(drawingDragState.startMy);
-          const startIdx = xToIdxF(drawingDragState.startMx);
-          if (startPrice !== null && startIdx !== null){
-            const dIdx = fidx - startIdx;
+          const startT = xToTime(drawingDragState.startMx);
+          if (startPrice !== null && startT !== null){
+            const dT = ft - startT;
             const dPrice = price - startPrice;
-            dr.p1 = { idx: drawingDragState.origP1.idx + dIdx, price: drawingDragState.origP1.price + dPrice };
-            dr.p2 = { idx: drawingDragState.origP2.idx + dIdx, price: drawingDragState.origP2.price + dPrice };
+            dr.p1 = { t: drawingDragState.origP1.t + dT, price: drawingDragState.origP1.price + dPrice };
+            dr.p2 = { t: drawingDragState.origP2.t + dT, price: drawingDragState.origP2.price + dPrice };
           }
         }
       }
@@ -3046,19 +3645,19 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
 
     // ---- drawing tools ----
     if (drawTool !== "cursor" && mx < rect.width - AXIS_W){
-      const idx = xToIdxF(mx);
+      const t = xToTime(mx);
       const price = yToPrice(my);
-      if (idx === null || price === null) return;
+      if (t === null || price === null) return;
       if (drawTool === "hline"){
-        getDrawings().push({ id: nextDrawingId++, type:"hline", p1:{idx,price}, p2:{idx,price}, ...newDrawingExtra("hline") });
+        getDrawings().push({ id: nextDrawingId++, type:"hline", p1:{t,price}, p2:{t,price}, ...newDrawingExtra("hline") });
         setDrawTool("cursor");
         return;
       }
       if (!activeDrawingDraft){
-        activeDrawingDraft = { id:null, type: drawTool, p1:{idx,price}, p2:{idx,price}, ...newDrawingExtra(drawTool) };
+        activeDrawingDraft = { id:null, type: drawTool, p1:{t,price}, p2:{t,price}, ...newDrawingExtra(drawTool) };
       } else {
         const list = getDrawings();
-        list.push({ ...activeDrawingDraft, id: nextDrawingId++, p2:{idx,price} });
+        list.push({ ...activeDrawingDraft, id: nextDrawingId++, p2:{t,price} });
         activeDrawingDraft = null;
         setDrawTool("cursor");
       }
@@ -3102,7 +3701,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     }
 
     if (pickMode){
-      if (hoverIndex !== null){ startReplayAt(scr, hoverIndex); setPickMode(false); }
+      pickReplayAt(scr, mx);
       return;
     }
     if (pendingPickMode){
@@ -3215,6 +3814,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     const scr = getActiveScreen();
     if (!scr || !scr.symbol) return;
     if (e.touches.length === 1){
+      tapInfo = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() };
       dragState = { mode: "pan", lastX: e.touches[0].clientX, lastY: e.touches[0].clientY };
     } else if (e.touches.length === 2){
       dragState = null;
@@ -3281,13 +3881,25 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     }
   }, { passive:false });
 
-  chartCanvas.addEventListener("touchend", () => {
+  let tapInfo = null;
+  chartCanvas.addEventListener("touchend", (e) => {
     dragState = null; pinchStartDist = null; pinchStartCenter = null;
+    const scr = getActiveScreen();
+    if (tapInfo && pickMode && scr && scr.symbol && e.changedTouches.length === 1){
+      const c = e.changedTouches[0];
+      if (Math.hypot(c.clientX - tapInfo.x, c.clientY - tapInfo.y) < 10 && Date.now() - tapInfo.t < 500){
+        pickReplayAt(scr, c.clientX - chartCanvas.getBoundingClientRect().left);
+      }
+    }
+    tapInfo = null;
   });
 
   window.addEventListener("keydown", (e) => {
     const typingInField = ["INPUT","SELECT","TEXTAREA"].includes(document.activeElement && document.activeElement.tagName);
     if (e.key === "Escape"){
+      if (isMenuOpen()){ closeMenu(); return; }
+      if (!el("modeModal").classList.contains("hidden")){ closeModeModal(); return; }
+      if (!el("exitSaveModal").classList.contains("hidden")){ closeExitSaveModal(); return; }
       if (!ctxMenu.classList.contains("hidden")) closeContextMenu();
       if (pickMode) setPickMode(false);
       if (pendingPickMode){
@@ -3315,7 +3927,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   function setPickMode(on){
     pickMode = on;
     el("pickStartBtn").classList.toggle("active", on);
-    el("replayShortcutBtn").classList.toggle("active", on);
+    el("modeBtn").classList.toggle("picking", on);
     el("pickModeBanner").classList.toggle("hidden", !on);
   }
   el("pickStartBtn").addEventListener("click", () => setPickMode(!pickMode));
@@ -3342,20 +3954,116 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     try{ min = sessionStorage.getItem(RF_MINIMIZED_KEY) === "1"; }catch(err){ /* ignore */ }
     setReplayMinimized(min);
   })();
-  el("replayShortcutBtn").addEventListener("click", () => {
-    const scr = getActiveScreen();
-    if (!scr || !scr.symbol){ alert("Pilih pair terlebih dahulu di Watchlist."); return; }
-    setPickMode(!pickMode);
-  });
+  // titik awal replay dari posisi X di chart (klik mouse / tap layar sentuh)
+  function pickReplayAt(scr, mx){
+    const d = library[scr.symbol][scr.timeframe], f = xToIdxF(mx);
+    if (f === null) return;
+    startReplayAt(scr, Math.max(0, Math.min(d.n - 1, Math.floor(f))));
+    setPickMode(false);
+  }
+  function promptPickStart(){
+    setPickMode(true);
+    toast("Klik candle di chart untuk memilih titik awal replay.");
+  }
 
-  function startReplayAt(scr, idx){
+  /* ---------- Sub-bar replay berbasis M1 ----------
+     Saat replay di timeframe > M1 dan data M1 mencakup titik waktunya, tiap langkah memajukan 1 candle M1.
+     Candle timeframe aktif dibentuk bertahap (H/L/C) dari M1 yang sudah tampil saja -> tanpa kebocoran masa depan.
+     Kalau data M1 tidak ada / tidak mencakup, replay otomatis turun ke mode per-candle timeframe aktif. */
+  function resetReplayState(scr){
+    const r = scr.replay;
+    r.active = false; r.sub = false; r.m1 = -1; r.live = null;
+    const d = scr.symbol && library[scr.symbol] && library[scr.symbol][scr.timeframe];
+    r.index = d ? d.n - 1 : 0;
+  }
+
+  function canSub(scr, t){
+    if (!scr || !scr.symbol || scr.timeframe === "M1") return false;
+    const m = getM1(scr.symbol);
+    return !!m && m.time[0] <= t && t <= m.time[m.n - 1];
+  }
+
+  // Posisikan replay pada candle M1 ke-m1i; hitung candle TF yang memuatnya + OHLC yang terbentuk.
+  function setSubPosition(scr, m1i){
+    const d = library[scr.symbol][scr.timeframe], m = getM1(scr.symbol), r = scr.replay;
+    m1i = Math.max(0, Math.min(m.n - 1, m1i));
+    const i = Math.max(0, upperBound(d.time, m.time[m1i], 0, d.n) - 1);
+    let lv = r.live;
+    let k = 0;
+    if (lv && lv.i === i && r.m1 >= 0 && m1i >= r.m1){
+      k = r.m1 + 1;               // lanjut inkremental di candle yang sama
+    } else {
+      const o = d.open[i];
+      lv = { i, o, h:o, l:o, c:o };
+      k = lowerBound(m.time, d.time[i], 0, m.n);  // hitung ulang dari awal candle TF
+    }
+    for (; k <= m1i; k++){
+      if (m.high[k] > lv.h) lv.h = m.high[k];
+      if (m.low[k] < lv.l) lv.l = m.low[k];
+      lv.c = m.close[k];
+    }
+    r.live = lv; r.index = i; r.m1 = m1i;
+  }
+
+  // t = unix detik. after=true: candle pertama >= t (pilih titik awal/tanggal); false: terakhir <= t (ganti TF).
+  function startReplayAtTime(scr, t, after){
     stopPlaying(scr);
     const d = library[scr.symbol][scr.timeframe];
-    scr.replay.active = true;
-    scr.replay.index = Math.max(0, Math.min(d.n - 1, idx));
-    scr.view.end = scr.replay.index;
+    const r = scr.replay;
+    r.active = true;
+    if (canSub(scr, t)){
+      const m = getM1(scr.symbol);
+      r.sub = true;
+      setSubPosition(scr, after ? lowerBound(m.time, t, 0, m.n) : upperBound(m.time, t, 0, m.n) - 1);
+    } else {
+      if (scr.timeframe !== "M1"){
+        toast(getM1(scr.symbol) ? "Data M1 tidak mencakup titik ini — replay berjalan per candle " + scr.timeframe + "."
+                                : "Data M1 belum dimuat — replay berjalan per candle " + scr.timeframe + ".");
+      }
+      r.sub = false; r.m1 = -1; r.live = null;
+      const i = after ? lowerBound(d.time, t, 0, d.n) : upperBound(d.time, t, 0, d.n) - 1;
+      r.index = Math.max(0, Math.min(d.n - 1, i));
+    }
+    scr.view.end = r.index;
     updateReplayUI();
+  }
+
+  function startReplayAt(scr, idx){
+    const d = library[scr.symbol][scr.timeframe];
+    idx = Math.max(0, Math.min(d.n - 1, idx));
+    startReplayAtTime(scr, d.time[idx], true);
     refreshTradingUI();
+  }
+
+  function replayCursor(scr){ return scr.replay.sub ? scr.replay.m1 : scr.replay.index; }
+  function advanceOrders(scr, before){
+    const now = replayCursor(scr);
+    if (now <= before) return;
+    if (scr.replay.sub) processM1Forward(scr.symbol, before, now);
+    else processBarsForward(scr.symbol, scr.timeframe, before, now);
+  }
+
+  // Dipakai saat data dimuat ulang (arsip index berubah): ingat posisi tiap layar lalu pulihkan berdasar waktu.
+  function snapshotScreens(){
+    return screens.filter(s => s.symbol).map(s => ({
+      id: s.id, symbol: s.symbol, timeframe: s.timeframe, active: s.replay.active,
+      t: s.replay.active ? replayTimeOf(s) : null
+    }));
+  }
+  function restoreScreens(snap){
+    if (!snap || !snap.length) return;
+    snap.forEach(sn => {
+      const scr = screens.find(s => s.id === sn.id);
+      if (!scr) return;
+      stopPlaying(scr);
+      const d = library[sn.symbol] && library[sn.symbol][sn.timeframe];
+      if (!d){ scr.symbol = null; scr.timeframe = null; resetReplayState(scr); return; }
+      scr.view.end = d.n - 1;
+      scr.view.count = Math.max(1, Math.min(scr.view.count, d.n));
+      resetReplayState(scr);
+      if (sn.active && sn.t != null) startReplayAtTime(scr, sn.t, false);
+    });
+    renderTabs(); updateTopbarForActiveScreen(); refreshTradingUI();
   }
 
   function stopPlaying(scr){
@@ -3369,7 +4077,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   function togglePlay(){
     const scr = getActiveScreen();
     if (!scr || !scr.symbol) return;
-    if (!scr.replay.active) startReplayAt(scr, Math.max(0, Math.round(library[scr.symbol][scr.timeframe].n * 0.7)));
+    if (!scr.replay.active){ promptPickStart(); return; }
     if (scr.replay.playing){
       stopPlaying(scr);
       return;
@@ -3378,14 +4086,20 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     el("playBtn").classList.add("playing");
     el("playBtn").innerHTML = iconSvg("pause");
     const tick = () => {
-      const d = library[scr.symbol][scr.timeframe];
-      if (scr.replay.index >= d.n - 1){ stopPlaying(scr); return; }
-      const prevIdx = scr.replay.index;
-      scr.replay.index++;
-      // Shift the viewport by the same delta instead of snapping to replay.index — this
-      // preserves any manual pan the user did, so dragging still works mid-playback.
-      scr.view.end += (scr.replay.index - prevIdx);
-      processBarsForward(scr.symbol, scr.timeframe, prevIdx, scr.replay.index);
+      const r = scr.replay;
+      const prevIdx = r.index, before = replayCursor(scr);
+      if (r.sub){
+        const m = getM1(scr.symbol);
+        if (!m || r.m1 >= m.n - 1){ stopPlaying(scr); return; }
+        setSubPosition(scr, r.m1 + 1);
+      } else {
+        const d = library[scr.symbol][scr.timeframe];
+        if (r.index >= d.n - 1){ stopPlaying(scr); return; }
+        r.index++;
+      }
+      // geser viewport sebesar delta yang sama (bukan snap) supaya pan manual tetap terjaga saat playback
+      scr.view.end += (r.index - prevIdx);
+      advanceOrders(scr, before);
       updateReplayUI();
       refreshTradingUI();
     };
@@ -3403,48 +4117,122 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     const scr = getActiveScreen();
     if (!scr || !scr.symbol) return;
     stopPlaying(scr);
-    if (!scr.replay.active) startReplayAt(scr, library[scr.symbol][scr.timeframe].n - 1);
-    const prevIdx = scr.replay.index;
-    scr.replay.index = Math.max(0, scr.replay.index - 1);
-    scr.view.end += (scr.replay.index - prevIdx);
+    if (!scr.replay.active){ promptPickStart(); return; }
+    const r = scr.replay, prevIdx = r.index;
+    if (r.sub) setSubPosition(scr, r.m1 - 1);
+    else r.index = Math.max(0, r.index - 1);
+    scr.view.end += (r.index - prevIdx);
     updateReplayUI(); refreshTradingUI();
   });
   el("stepFwdBtn").addEventListener("click", () => {
     const scr = getActiveScreen();
     if (!scr || !scr.symbol) return;
     stopPlaying(scr);
-    const d = library[scr.symbol][scr.timeframe];
-    if (!scr.replay.active) startReplayAt(scr, 0);
-    const prevIdx = scr.replay.index;
-    scr.replay.index = Math.min(d.n - 1, scr.replay.index + 1);
-    scr.view.end += (scr.replay.index - prevIdx);
-    processBarsForward(scr.symbol, scr.timeframe, prevIdx, scr.replay.index);
+    if (!scr.replay.active){ promptPickStart(); return; }
+    const r = scr.replay, prevIdx = r.index, before = replayCursor(scr);
+    if (r.sub) setSubPosition(scr, r.m1 + 1);
+    else r.index = Math.min(library[scr.symbol][scr.timeframe].n - 1, r.index + 1);
+    scr.view.end += (r.index - prevIdx);
+    advanceOrders(scr, before);
     updateReplayUI(); refreshTradingUI();
   });
 
-  el("exitReplayBtn").addEventListener("click", () => {
+  function doExitReplay(){
     const scr = getActiveScreen();
     if (!scr || !scr.symbol) return;
     stopPlaying(scr);
-    scr.replay.active = false;
+    resetReplayState(scr);
     scr.view.end = library[scr.symbol][scr.timeframe].n - 1;
-    setPickMode(false);
+    setPickMode(appMode === "backtest");   // tetap di mode Backtest: langsung ajak pilih titik awal baru
     updateReplayUI(); refreshTradingUI();
+  }
+
+  /* Keluar replay: kalau ada trade yang belum diputuskan (disimpan / dibuang), tanya dulu. */
+  function closeExitSaveModal(){ el("exitSaveModal").classList.add("hidden"); }
+  function setExitBusy(b){ ["exitSaveBtn","exitDiscardBtn","exitCancelBtn"].forEach(id => { el(id).disabled = b; }); }
+  let exitAfter = null;   // aksi lanjutan setelah dialog (keluar replay / ganti mode)
+  function openExitSaveModal(after){
+    exitAfter = typeof after === "function" ? after : doExitReplay;
+    const s = computeStats(), user = fbAuth && fbAuth.currentUser, open = positions.length;
+    el("exitSaveSummary").textContent = s.n + " trade selesai · Total R " + fmtSigned(s.totalR) + " · Win rate " + s.winRate.toFixed(0) +
+      "% · Saldo " + fmtMoney(account.balance) + (open ? " · " + open + " posisi masih terbuka" : "");
+    el("exitSaveHint").textContent = user
+      ? "Hasil akan disimpan ke akun " + (user.email || user.displayName || "kamu") + " di cloud (Firebase)."
+      : "Kamu belum masuk. Masuk dulu agar hasil bisa disimpan ke cloud — replay tidak ditutup sampai kamu memilih.";
+    el("exitSaveBtn").textContent = user ? "Simpan & Keluar" : "Masuk untuk Menyimpan";
+    el("exitSaveStatus").className = "modal-status";
+    setExitBusy(false);
+    el("exitSaveModal").classList.remove("hidden");
+  }
+  el("exitReplayBtn").addEventListener("click", () => {
+    const scr = getActiveScreen();
+    if (!scr || !scr.symbol) return;
+    if (unsavedCount() > 0) openExitSaveModal(doExitReplay); else doExitReplay();
+  });
+  el("exitCancelBtn").addEventListener("click", closeExitSaveModal);
+  el("exitDiscardBtn").addEventListener("click", () => {
+    markHistoryDecided();
+    closeExitSaveModal();
+    (exitAfter || doExitReplay)();
+  });
+  el("exitSaveBtn").addEventListener("click", async (e) => {
+    if (!(fbAuth && fbAuth.currentUser)){
+      e.stopPropagation();       // tanpa ini klik yang sama langsung menutup popover akun yang baru dibuka
+      closeExitSaveModal();
+      closeAllPopovers();
+      el("authPopover").classList.remove("hidden");
+      return;
+    }
+    setExitBusy(true);
+    const st = el("exitSaveStatus");
+    st.className = "modal-status show loading";
+    st.textContent = "Menyimpan ke cloud…";
+    const r = await saveBacktestToCloud();
+    setExitBusy(false);
+    if (r.ok){
+      closeExitSaveModal();
+      (exitAfter || doExitReplay)();
+      toast("Hasil backtest tersimpan ke cloud.");
+      if (currentBtTab === "cloud") renderCloudPanel();
+    } else {
+      st.className = "modal-status show err";
+      st.textContent = r.message + " Kamu bisa coba lagi, atau keluar tanpa menyimpan.";
+    }
   });
 
+  // Scrub bar bergerak di level candle timeframe aktif; play/step tetap per M1 saat mode sub-bar.
   el("scrubBar").addEventListener("input", (e) => {
     const scr = getActiveScreen();
     if (!scr || !scr.symbol) return;
     stopPlaying(scr);
     const d = library[scr.symbol][scr.timeframe];
-    const frac = parseInt(e.target.value,10) / 1000;
-    const idx = Math.round(frac * (d.n - 1));
-    const oldIdx = scr.replay.active ? scr.replay.index : -1;
-    scr.replay.active = true;
-    scr.replay.index = idx;
-    scr.view.end = idx;
-    if (idx > oldIdx) processBarsForward(scr.symbol, scr.timeframe, oldIdx, idx);
+    const idx = Math.round(parseInt(e.target.value, 10) / 1000 * (d.n - 1));
+    const r = scr.replay;
+    const before = r.active ? replayCursor(scr) : -1;
+    if (!r.active){
+      startReplayAtTime(scr, d.time[idx], true);
+    } else if (r.sub){
+      const m = getM1(scr.symbol);
+      setSubPosition(scr, Math.min(m.n - 1, lowerBound(m.time, d.time[idx], 0, m.n)));
+    } else {
+      r.index = idx;
+    }
+    scr.view.end = r.index;
+    advanceOrders(scr, before);
     updateReplayUI(); refreshTradingUI();
+  });
+
+  // Lompat ke tanggal (00:00 WIB)
+  el("rfDateGoBtn").addEventListener("click", () => {
+    const scr = getActiveScreen();
+    if (!scr || !scr.symbol) return;
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(el("rfDateInput").value || "");
+    if (!m){ toast("Pilih tanggal dulu."); return; }
+    const d = library[scr.symbol][scr.timeframe];
+    const ts = zonedMidnightToEpoch(+m[1], +m[2], +m[3]);   // 00:00 di zona waktu tampilan
+    if (ts > d.time[d.n - 1]){ toast("Tanggal di luar rentang data."); return; }
+    startReplayAtTime(scr, Math.max(ts, d.time[0]), true);
+    refreshTradingUI();
   });
 
   function updateReplayUI(){
@@ -3453,11 +4241,11 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     ["stepBackBtn","stepFwdBtn","playBtn","pickStartBtn","exitReplayBtn","speedSel","scrubBar"].forEach(id => {
       el(id).disabled = !hasData;
     });
-    // jendela replay selalu standby (tampil) selama replay aktif di screen ini, dan
-    // tombol "Replay" di topbar menyala (glow) sepanjang sesi replay berlangsung —
-    // bukan cuma saat mode "pilih titik awal" saja.
-    el("replayFloat").classList.toggle("hidden", !hasData || !scr.replay.active);
-    el("replayShortcutBtn").classList.toggle("replay-live", !!(hasData && scr.replay.active));
+    // jendela replay selalu standby selama replay aktif di screen ini; tombol "Replay" menyala sepanjang sesi
+    el("replayFloat").classList.toggle("hidden", !hasData || appMode !== "backtest");
+    el("modeBtn").classList.toggle("replay-live", !!(hasData && appMode === "backtest" && scr.replay.active));
+    const sub = !!(hasData && scr.replay.active && scr.replay.sub);
+    el("rfModeTag").classList.toggle("hidden", !sub);
     if (!hasData){
       el("posText").textContent = "0 / 0";
       el("dateText").textContent = "—";
@@ -3467,8 +4255,17 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     }
     const d = library[scr.symbol][scr.timeframe];
     const idx = scr.replay.active ? scr.replay.index : d.n - 1;
-    el("posText").textContent = `${idx+1} / ${d.n}`;
-    el("dateText").textContent = fmtDateFull(d.time[idx]);
+    if (sub){
+      const m = getM1(scr.symbol);
+      el("posText").textContent = `M1 ${scr.replay.m1 + 1} / ${m.n}`;
+      el("dateText").textContent = fmtDateFull(m.time[scr.replay.m1]);
+    } else if (!scr.replay.active){
+      el("posText").textContent = "—";
+      el("dateText").textContent = "Pilih titik awal replay";
+    } else {
+      el("posText").textContent = `${(idx+1).toLocaleString("id-ID")} / ${d.n.toLocaleString("id-ID")}`;
+      el("dateText").textContent = fmtDateFull(d.time[idx]);
+    }
     const frac = d.n > 1 ? idx / (d.n - 1) : 0;
     el("scrubFill").style.width = (frac*100) + "%";
     el("scrubHead").style.left = (frac*100) + "%";
@@ -3527,6 +4324,286 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
      Persisted in localStorage; picked from the Pengaturan popover
      or quick-toggled (mode only) from the topbar moon icon.
      ============================================================ */
+  /* ============================================================
+     TOAST + PANEL MT5 (backend lokal /api). Semua teks dari server
+     dipasang lewat textContent (tidak pernah innerHTML).
+     ============================================================ */
+  let toastTimer = null;
+  function toast(msg){
+    const t = el("toast");
+    t.textContent = msg;
+    t.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.add("hidden"), 4500);
+  }
+
+  const MT5_TF = ["M1","M5","M15","M30","H1","H4","D1","W1","MN"];
+  const mt5Sel = new Set(["M1","M5","M15","H1","H4","D1"]);
+  // ukuran potongan per permintaan (hari); harus <= MAX_DAYS di backend. Timeframe lain: satu permintaan penuh.
+  const MT5_CHUNK_DAYS = { M1:30, M5:150, M15:500, M30:1000 };
+  let mt5Busy = false, mt5Cancel = false;
+
+  function mt5Msg(text, kind){
+    const b = el("mt5Msg");
+    b.textContent = text;
+    b.className = "mt5-msg" + (kind ? " " + kind : "");
+  }
+  function mt5SetStatus(text, kind){
+    const b = el("mt5Status");
+    b.textContent = text;
+    b.className = "mt5-status " + kind;
+  }
+  async function apiJson(path, method, body){
+    const res = await fetch("/api" + path, {
+      method: method || "GET", cache: "no-store",
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined
+    });
+    let data = null;
+    try{ data = await res.json(); }catch(err){ /* bukan JSON */ }
+    if (!res.ok){
+      const det = data && data.detail;
+      throw new Error(typeof det === "string" ? det : "Permintaan ditolak server (HTTP " + res.status + "). Periksa isian form.");
+    }
+    return data;
+  }
+
+  const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+  function addDays(iso, n){
+    const d = new Date(iso + "T00:00:00Z");
+    d.setUTCDate(d.getUTCDate() + n);
+    return d.toISOString().slice(0, 10);
+  }
+  // pecah [from,to] (YYYY-MM-DD, inklusif) menjadi potongan berurutan sepanjang <= days hari
+  function buildChunks(from, to, days){
+    if (!days) return [[from, to]];
+    const out = [];
+    let a = from;
+    while (a <= to){
+      let b = addDays(a, days - 1);
+      if (b > to) b = to;
+      out.push([a, b]);
+      a = addDays(b, 1);
+    }
+    return out;
+  }
+
+  function setMt5Busy(b){
+    mt5Busy = b;
+    ["mt5FetchBtn","mt5UpdateBtn","mt5ConnectBtn"].forEach(id => { el(id).disabled = b; });
+    el("mt5CancelBtn").classList.toggle("hidden", !b);
+    el("mt5Progress").classList.toggle("hidden", !b);
+    if (!b) el("mt5ProgressFill").style.width = "0%";
+  }
+  function setMt5Progress(done, total, label){
+    el("mt5ProgressFill").style.width = (total ? done / total * 100 : 0) + "%";
+    mt5Msg(label + "  (" + done + "/" + total + ")");
+  }
+
+  async function loadMt5Symbols(){
+    try{
+      const r = await apiJson("/mt5/symbols");
+      const dl = el("mt5SymbolList");
+      dl.innerHTML = "";
+      r.symbols.forEach(sym => { const o = document.createElement("option"); o.value = sym; dl.appendChild(o); });
+    }catch(err){ /* daftar simbol opsional */ }
+  }
+
+  async function refreshMt5Status(){
+    if (location.protocol === "file:"){
+      mt5SetStatus("Backend belum aktif — jalankan ./start.sh lalu buka alamat yang tampil di terminal", "off");
+      return;
+    }
+    try{
+      const st = await apiJson("/status");
+      const pathEl = el("mt5Path");
+      if (!pathEl.value) pathEl.value = st.settings.mt5_path || st.suggested_path || "";
+      lastStatus = st; renderBrokerUI(st); initMt5DatesOnce(st);
+      const label = st.mode === "worker" ? "MT5 via worker Wine" : "MT5 langsung";
+      if (st.mode === "none"){
+        mt5SetStatus(st.platform === "win32"
+          ? "Backend aktif · paket MetaTrader5 belum terpasang (pip install MetaTrader5)."
+          : "Backend aktif · worker MT5 (Wine) belum berjalan. Di terminal: ./start.sh all  (atau ./start.sh worker). Belum ada Python di Wine? ./start.sh wine-setup", "warn");
+      } else if (st.connected){
+        mt5SetStatus("Terhubung · " + label + (st.info && st.info.server ? " · " + st.info.server : ""), "ok");
+        if (!el("mt5SymbolList").children.length) loadMt5Symbols();
+      } else {
+        mt5SetStatus(label + " siap · belum terhubung ke terminal MT5 — klik Hubungkan.", "warn");
+      }
+    }catch(err){
+      mt5SetStatus("Backend tidak terjangkau — jalankan ./start.sh lalu buka alamat yang tampil di terminal", "off");
+    }
+  }
+
+  async function mt5Connect(){
+    if (mt5Busy) return;
+    setMt5Busy(true);
+    el("mt5CancelBtn").classList.add("hidden"); el("mt5Progress").classList.add("hidden");
+    mt5Msg("Menghubungkan ke MT5… (pertama kali bisa beberapa puluh detik)");
+    try{
+      await apiJson("/mt5/connect", "POST", { path: el("mt5Path").value });
+      mt5Msg("Terhubung.", "ok");
+      loadMt5Symbols();
+    }catch(err){
+      mt5Msg(err.message, "err");
+    }finally{
+      setMt5Busy(false);
+      refreshMt5Status();
+    }
+  }
+
+  // Pastikan terhubung sebelum menarik data (otomatis menghubungkan memakai path yang tersimpan/terisi).
+  async function ensureMt5Connected(){
+    const st = await apiJson("/status");
+    if (st.mode === "none") throw new Error(st.platform === "win32"
+      ? "Paket MetaTrader5 belum terpasang (pip install MetaTrader5)."
+      : "Worker MT5 (Wine) belum berjalan. Jalankan ./start.sh all (atau ./start.sh worker) di terminal.");
+    if (st.connected) return;
+    mt5Msg("Menghubungkan ke MT5…");
+    await apiJson("/mt5/connect", "POST", { path: el("mt5Path").value });
+    loadMt5Symbols();
+    refreshMt5Status();
+  }
+
+  // plans = [{tf, from, to}] (YYYY-MM-DD). Rentang panjang dipecah per potongan agar ringan & bisa dibatalkan.
+  async function runMt5Job(symbol, plans){
+    if (mt5Busy) return;
+    setMt5Busy(true);
+    mt5Cancel = false;
+    const stats = {};
+    plans.forEach(p => { stats[p.tf] = { candles:0, error:null }; });
+    const tasks = [];
+    plans.forEach(p => buildChunks(p.from, p.to, MT5_CHUNK_DAYS[p.tf]).forEach(c => tasks.push({ tf:p.tf, from:c[0], to:c[1] })));
+    let done = 0, fatal = null;
+    try{
+      await ensureMt5Connected();
+      for (const t of tasks){
+        if (mt5Cancel) break;
+        const st = stats[t.tf];
+        if (!st.error){
+          setMt5Progress(done, tasks.length, t.tf + " · " + t.from + " → " + t.to);
+          try{
+            const res = await apiJson("/mt5/fetch", "POST", { symbol, timeframes:[t.tf], date_from:t.from, date_to:t.to });
+            const r = res.results && res.results[0];
+            if (!r) st.error = "Tidak ada balasan dari server.";
+            else if (!r.ok) st.error = r.error;
+            else st.candles += r.candles;
+          }catch(err){ st.error = err.message; }
+        }
+        done++;
+      }
+    }catch(err){ fatal = err.message; }
+    setMt5Busy(false);
+    if (fatal){ mt5Msg(fatal, "err"); return; }
+    const total = plans.reduce((a, p) => a + stats[p.tf].candles, 0);
+    const anyErr = plans.some(p => stats[p.tf].error);
+    const lines = plans.map(p => {
+      const st = stats[p.tf];
+      return p.tf + ": " + (st.error ? st.error : st.candles ? st.candles.toLocaleString("id-ID") + " candle" : "tidak ada candle pada rentang ini");
+    });
+    mt5Msg((mt5Cancel ? "Dibatalkan.\n" : "") + lines.join("\n"), anyErr ? (total ? "warn" : "err") : (total ? "ok" : "warn"));
+    if (total > 0) await autoLoad();
+  }
+
+  function mt5Inputs(){
+    const symbol = el("mt5Symbol").value.trim();
+    const tfs = MT5_TF.filter(t => mt5Sel.has(t));
+    if (!symbol){ mt5Msg("Isi simbol dulu.", "err"); return null; }
+    if (!/^[A-Za-z0-9._-]{1,32}$/.test(symbol)){ mt5Msg("Simbol hanya boleh huruf, angka, titik, minus, underscore.", "err"); return null; }
+    if (!tfs.length){ mt5Msg("Pilih minimal satu timeframe.", "err"); return null; }
+    return { symbol, tfs };
+  }
+
+  async function mt5Fetch(){
+    if (mt5Busy) return;
+    const inp = mt5Inputs();
+    if (!inp) return;
+    const from = el("mt5From").value, to = el("mt5To").value;
+    if (!from || !to){ mt5Msg("Isi rentang tanggal.", "err"); return; }
+    if (to < from){ mt5Msg("Tanggal akhir harus setelah tanggal awal.", "err"); return; }
+    await runMt5Job(inp.symbol, inp.tfs.map(tf => ({ tf, from, to })));
+  }
+
+  // Lanjutkan dari candle terakhir yang tersimpan (per timeframe) sampai hari ini.
+  async function mt5UpdateLatest(){
+    if (mt5Busy) return;
+    const inp = mt5Inputs();
+    if (!inp) return;
+    let info;
+    try{ info = await apiJson("/data/" + encodeURIComponent(inp.symbol)); }
+    catch(err){ mt5Msg(err.message, "err"); return; }
+    try{ lastStatus = await apiJson("/status"); }catch(err){ /* pakai nilai terakhir */ }
+    const today = brokerTodayIso();          // tanggal kalender JAM BROKER
+    const plans = [], skipped = [];
+    inp.tfs.forEach(tf => {
+      if (!info[tf]) { skipped.push(tf); return; }
+      const last = info[tf].last_broker_date;
+      plans.push({ tf, from: last > today ? today : last, to: today });
+    });
+    if (!plans.length){ mt5Msg("Belum ada data tersimpan untuk " + inp.symbol + " pada timeframe terpilih — gunakan Tarik Data dulu.", "warn"); return; }
+    if (skipped.length) toast("Dilewati (belum ada data): " + skipped.join(", "));
+    await runMt5Job(inp.symbol, plans);
+  }
+
+  function initMt5Panel(){
+    const row = el("mt5TfRow");
+    MT5_TF.forEach(tf => {
+      const chip = document.createElement("span");
+      chip.className = "wl-tf-chip" + (mt5Sel.has(tf) ? " loaded" : "");
+      chip.textContent = tf;
+      chip.addEventListener("click", () => {
+        if (mt5Sel.has(tf)) mt5Sel.delete(tf); else mt5Sel.add(tf);
+        chip.classList.toggle("loaded", mt5Sel.has(tf));
+      });
+      row.appendChild(chip);
+    });
+    el("mt5To").value = isoDay(Date.now());
+    el("mt5From").value = isoDay(Date.now() - 30 * 86400000);
+    [["7 hari",7],["30 hari",30],["90 hari",90],["1 tahun",365]].forEach(([label, days]) => {
+      const chip = document.createElement("span");
+      chip.className = "wl-tf-chip";
+      chip.textContent = label;
+      chip.addEventListener("click", () => {
+        const to = brokerTodayIso();
+        el("mt5To").value = to;
+        el("mt5From").value = addDays(to, -days);
+      });
+      el("mt5Presets").appendChild(chip);
+    });
+    el("mt5ConnectBtn").addEventListener("click", mt5Connect);
+    el("mt5FetchBtn").addEventListener("click", mt5Fetch);
+    el("mt5UpdateBtn").addEventListener("click", mt5UpdateLatest);
+    el("mt5CancelBtn").addEventListener("click", () => { mt5Cancel = true; mt5Msg("Membatalkan setelah bagian yang sedang berjalan selesai…"); });
+    refreshMt5Status();
+  }
+
+  /* ---------- Kedalaman Neumorphism: --neu-d (jarak), --neu-b (blur), --neu-k (intensitas) ---------- */
+  const NEU_KEY = "alhaza_neu_depth_v1";
+  const NEU_DEFAULT = { d:5, b:11, k:100 };
+  let neuDepth = Object.assign({}, NEU_DEFAULT);
+  function applyNeuDepth(save){
+    const st = document.documentElement.style;
+    st.setProperty("--neu-d", neuDepth.d + "px");
+    st.setProperty("--neu-b", neuDepth.b + "px");
+    st.setProperty("--neu-k", neuDepth.k + "%");
+    [["neuDepth","d"],["neuBlur","b"],["neuStrength","k"]].forEach(([id, key]) => {
+      el(id).value = neuDepth[key];
+      el(id + "Val").textContent = neuDepth[key];
+    });
+    if (save){ try{ localStorage.setItem(NEU_KEY, JSON.stringify(neuDepth)); }catch(err){ /* ignore */ } }
+  }
+  function initNeuDepth(){
+    try{
+      const raw = JSON.parse(localStorage.getItem(NEU_KEY) || "null");
+      if (raw) neuDepth = { d: clampNum(raw.d, 1, 12, 5), b: clampNum(raw.b, 4, 30, 11), k: clampNum(raw.k, 20, 100, 100) };
+    }catch(err){ /* ignore */ }
+    applyNeuDepth(false);
+    [["neuDepth","d"],["neuBlur","b"],["neuStrength","k"]].forEach(([id, key]) => {
+      el(id).addEventListener("input", () => { neuDepth[key] = parseFloat(el(id).value); applyNeuDepth(true); });
+    });
+    el("neuReset").addEventListener("click", () => { neuDepth = Object.assign({}, NEU_DEFAULT); applyNeuDepth(true); });
+  }
+
   const THEME_KEY = "alhaza_theme_pref_v1";
   const THEME_DEFAULT_CANDLES = {
     "glass-dark":  { up: "#2be08e", down: "#ff5c72" },
@@ -3556,6 +4633,8 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     document.documentElement.setAttribute("data-theme", theme);
     document.documentElement.setAttribute("data-mode", mode);
     saveThemePref(themePref);
+    const neuBox = el("neuDepthBox");
+    if (neuBox) neuBox.classList.toggle("hidden", theme !== "neumo");
 
     // sync swatch active state + quick-toggle icon
     document.querySelectorAll(".theme-swatch").forEach(btn => {
@@ -3581,6 +4660,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   }
 
   function initThemeSystem(){
+    initNeuDepth();
     const pref = loadThemePref();
     applyTheme(pref.theme, pref.mode);
 
@@ -3601,11 +4681,18 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   function init(){
     initThemeSystem();
     mountIcons();
+    initIndicators();
+    initTimeSettings();
+    initMenu();
+    initModes();
+    loadDrawings();
+    setInterval(saveDrawingsIfChanged, 1500);
+    window.addEventListener("beforeunload", saveDrawingsIfChanged);
+    setInterval(() => { if (isMenuOpen() && menuSection === "time") updateTimePreview(); }, 1000);
     resizeCanvas();
     renderWatchlist();
     renderTabs();
     updateTopbarForActiveScreen();
-    updateGithubBtnState();
     refreshTradingUI();
     setInterval(() => {
       const scr = getActiveScreen();
@@ -3614,6 +4701,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       updateTicketUI();
       if (!el("wlPanelBacktest").classList.contains("hidden")){ renderBacktestBody(); updateSummaryUI(); }
     }, 1000);
+    initMt5Panel();
     autoLoad(); // langsung coba baca folder data begitu halaman dibuka
   }
   init();
