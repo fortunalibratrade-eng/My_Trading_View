@@ -15,6 +15,13 @@
       var mode = (pref && pref.mode) || "light";
       document.documentElement.setAttribute("data-theme", theme);
       document.documentElement.setAttribute("data-mode", mode);
+      var nd = JSON.parse(localStorage.getItem("alhaza_neu_depth_v1") || "null");
+      if (nd){
+        var st = document.documentElement.style;
+        if (isFinite(+nd.d)) st.setProperty("--neu-d", (+nd.d) + "px");
+        if (isFinite(+nd.b)) st.setProperty("--neu-b", (+nd.b) + "px");
+        if (isFinite(+nd.k)) st.setProperty("--neu-k", (+nd.k) + "%");
+      }
     }catch(err){
       document.documentElement.setAttribute("data-theme", "neumo");
       document.documentElement.setAttribute("data-mode", "light");
@@ -22,50 +29,21 @@
   })();
 </script>
 </head>
-<body>
+<body data-mode="view">
 <div id="app">
 
   <header id="topbar">
-    <div class="settings-wrap">
-      <button id="settingsToggleBtn" class="ticon" title="Pengaturan Sumber Data"><span data-icon="settings"></span></button>
-      <div id="settingsPopover" class="popover hidden">
-        <label>Sumber Data</label>
-        <button id="loadBtn" class="mini-btn settings-item"><span data-icon="folder"></span> Muat Folder Data</button>
-        <button id="githubBtn" class="mini-btn settings-item" title="Atur sumber data dari repo GitHub"><span data-icon="source"></span> Sumber GitHub</button>
-        <div class="settings-sep"></div>
-        <div class="settings-label">Tampilan</div>
-        <div class="theme-grid" id="themeGrid">
-          <button type="button" class="theme-swatch" data-theme="glass" data-mode="light" title="Liquid Glass — Terang">
-            <span class="sw-preview sw-glass-light"></span>
-            <span class="sw-label">Glass Terang</span>
-            <span class="sw-check">✓</span>
-          </button>
-          <button type="button" class="theme-swatch" data-theme="glass" data-mode="dark" title="Liquid Glass — Gelap">
-            <span class="sw-preview sw-glass-dark"></span>
-            <span class="sw-label">Glass Gelap</span>
-            <span class="sw-check">✓</span>
-          </button>
-          <button type="button" class="theme-swatch" data-theme="neumo" data-mode="light" title="Neumorphism — Terang">
-            <span class="sw-preview sw-neumo-light"></span>
-            <span class="sw-label">Neumo Terang</span>
-            <span class="sw-check">✓</span>
-          </button>
-          <button type="button" class="theme-swatch" data-theme="neumo" data-mode="dark" title="Neumorphism — Gelap">
-            <span class="sw-preview sw-neumo-dark"></span>
-            <span class="sw-label">Neumo Gelap</span>
-            <span class="sw-check">✓</span>
-          </button>
-        </div>
-      </div>
-    </div>
-    <div class="divider"></div>
-    <div class="brand">AL-HAZA<span class="tm">TM</span></div>
+    <button id="brandBtn" class="brand brand-btn" title="Menu: Data, Tampilan, Waktu, Bantuan" aria-haspopup="dialog" aria-expanded="false">
+      <span class="brand-ic" data-icon="menu" data-icon-size="17"></span><span class="brand-text">AL-HAZA<span class="tm">TM</span></span>
+    </button>
     <div class="divider"></div>
     <div id="symbolInfo">
       <span class="sym" id="symName">— pilih pair —</span>
       <span class="tf" id="symTf">—</span>
     </div>
     <div id="tfButtons"></div>
+
+    <button id="modeCta" class="mode-cta" title="Pilih mode Backtest atau Normal"><span data-icon="layers" data-icon-size="15"></span> Pilih MODE untuk mulai <span class="mode-cta-arrow">▸</span></button>
 
     <div id="quickOrder">
       <input type="number" id="volInput" class="qv-input" step="0.01" min="0.01" value="0.10" title="Volume (lot)">
@@ -102,14 +80,12 @@
         <button id="indicatorToggleBtn" class="ticon" title="Indikator"><span data-icon="pulse"></span><span>Indikator</span></button>
         <div id="indicatorPopover" class="popover hidden">
           <label>Indikator Chart</label>
-          <label class="chk-row"><input type="checkbox" id="indEma20Chk"> <span>EMA 20</span></label>
-          <label class="chk-row"><input type="checkbox" id="indEma50Chk"> <span>EMA 50</span></label>
-          <label class="chk-row"><input type="checkbox" id="indSma50Chk"> <span>SMA 50</span></label>
-          <label class="chk-row"><input type="checkbox" id="indRsi14Chk"> <span>RSI 14</span></label>
-          <div class="ticket-hint">Indikator baru tampil di chart &amp; tombol ini menyala setelah kamu aktifkan salah satunya.</div>
+          <div id="indList"></div>
+          <label class="chk-row"><input type="checkbox" id="indCrossChk"> <span>Tandai persilangan EMA 1 / EMA 2</span></label>
+          <div class="ticket-hint">Indikator nonaktif sampai kamu centang. Pengaturan periode, sumber harga, warna, dan level RSI tersimpan; di mode replay sub-bar titik terakhir dihitung dari candle yang sedang terbentuk.</div>
         </div>
       </div>
-      <button class="ticon" id="replayShortcutBtn" title="Mulai / fokus Replay"><span data-icon="refresh"></span><span>Replay</span></button>
+      <button class="ticon mode-btn" id="modeBtn" title="Pilih mode: Backtest / Normal"><span data-icon="layers"></span><span class="mode-label">MODE</span><span id="modeBadge" class="mode-badge hidden"></span></button>
       <button class="ticon" title="Bagikan"><span data-icon="link"></span></button>
       <button class="ticon" id="themeQuickToggleBtn" title="Ganti mode terang/gelap"><span data-icon="moon"></span></button>
       <div class="auth-wrap">
@@ -165,6 +141,8 @@
       <div class="dtool-sep"></div>
       <button class="dtool" data-tool="trend" title="Trend Line"><span data-icon="trendline" data-icon-size="15"></span></button>
       <button class="dtool" data-tool="hline" title="Garis Horizontal"><span data-icon="hline" data-icon-size="15"></span></button>
+      <button class="dtool" data-tool="ray" title="Ray (garis satu arah)"><span data-icon="ray" data-icon-size="15"></span></button>
+      <button class="dtool" data-tool="extended" title="Garis Extended (dua arah)"><span data-icon="extendedline" data-icon-size="15"></span></button>
       <button class="dtool" data-tool="rect" title="Kotak"><span data-icon="rect" data-icon-size="15"></span></button>
       <button class="dtool" data-tool="fib" title="Fibonacci Retracement" style="font-size:10.5px;font-weight:700;">Fib</button>
       <div class="tool-style-wrap">
@@ -217,11 +195,15 @@
       <div id="pickModeBanner" class="hidden">Klik candle di chart untuk mulai replay dari titik itu</div>
       <button id="autoFitBtn" title="Auto Fit (reset tampilan ke skala otomatis)">A</button>
       <div id="emptyState" class="hidden">
-        <div class="big">Belum ada data dimuat</div>
-        <div class="small">Klik "Muat Folder Data" lalu pilih folder tempat index.html ini berada (berisi folder-folder seperti xauusdc-m5, btcusdc-h1, dst). Setelah dimuat, pilih pair &amp; timeframe dari Watchlist di kanan.</div>
-        <button id="emptyLoadBtn"><span data-icon="folder"></span> Muat Folder Data</button>
+        <div class="big">Belum ada data candle</div>
+        <div class="small">Buka menu <b>AL-HAZA → Data</b> untuk menarik data dari MetaTrader 5, atau muat folder data yang sudah ada.</div>
+        <div class="empty-actions">
+          <button id="emptyMenuBtn"><span data-icon="menu"></span> Buka Menu Data</button>
+          <button id="emptyLoadBtn"><span data-icon="folder"></span> Muat Folder Data</button>
+        </div>
       </div>
       <div id="loadingOverlay" class="hidden">Memuat data…</div>
+      <div id="toast" class="toast hidden"></div>
 
       <div id="draftTicketBar" class="draft-ticket hidden">
         <span class="dt-label" id="dtLabel">BUY · SL 90 · TP 180 poin · R/R 1:2,0</span>
@@ -233,7 +215,7 @@
       </div>
 
       <div id="replayFloat" class="replay-float hidden">
-        <div class="rf-handle"><span class="rf-dots" data-icon="grip" data-icon-size="13"></span><span>REPLAY</span><button id="pickStartBtn" class="rf-repick" title="Ubah titik awal replay"><span data-icon="target" data-icon-size="13"></span> Ubah Titik Awal</button><input type="date" id="rfDateInput" class="rf-date" title="Lompat ke tanggal"><button id="rfDateGoBtn" class="rf-date-go" title="Lompat titik awal replay ke tanggal ini"><span data-icon="calendar" data-icon-size="13"></span></button><button id="rfMinimizeBtn" class="rf-min-btn" title="Perkecil panel replay"><span data-icon="chevrondown" data-icon-size="13"></span></button></div>
+        <div class="rf-handle"><span class="rf-dots" data-icon="grip" data-icon-size="13"></span><span>REPLAY</span><span id="rfModeTag" class="rf-mode hidden" title="Replay berjalan per candle M1">M1</span><button id="pickStartBtn" class="rf-repick" title="Ubah titik awal replay"><span data-icon="target" data-icon-size="13"></span> Ubah Titik Awal</button><input type="date" id="rfDateInput" class="rf-date" title="Lompat ke tanggal"><button id="rfDateGoBtn" class="rf-date-go" title="Lompat titik awal replay ke tanggal ini"><span data-icon="calendar" data-icon-size="13"></span></button><button id="rfMinimizeBtn" class="rf-min-btn" title="Perkecil panel replay"><span data-icon="chevrondown" data-icon-size="13"></span></button></div>
         <div class="rf-body">
           <button class="rbtn" id="stepBackBtn" title="Mundur 1 candle"><span data-icon="skipback"></span></button>
           <button class="rbtn" id="playBtn" title="Play/Pause"><span data-icon="play"></span></button>
@@ -332,7 +314,7 @@
     <aside id="wlPanelBacktest" class="side-panel hidden">
       <div class="bt-scroll">
           <div class="bt-head">
-            <span>UJI MAJU</span><span class="bt-tag">REPLAY</span>
+            <span>UJI MAJU</span><span class="bt-tag" id="btModeTag">REPLAY</span>
             <button class="sp-close" id="closeBtBtn" title="Tutup" style="margin-left:auto;"><span data-icon="close" data-icon-size="13"></span></button>
           </div>
 
@@ -428,22 +410,189 @@
 
 </div>
 
-<div id="githubModal" class="modal-overlay hidden">
-  <div class="modal-box">
-    <div class="modal-title"><span data-icon="source" data-icon-size="16"></span> Sumber Data GitHub</div>
-    <label>Username GitHub</label>
-    <input id="ghUser" placeholder="mis. budi123" autocomplete="off">
-    <label>Nama Repo</label>
-    <input id="ghRepo" placeholder="mis. web-backtest-trading" autocomplete="off">
-    <label>Branch</label>
-    <input id="ghBranch" placeholder="main" value="main" autocomplete="off">
-    <div id="ghStatus" class="modal-status"></div>
-    <div class="modal-actions">
-      <button id="ghClear" class="mini-btn">Hapus Sumber</button>
-      <button id="ghCancel" class="mini-btn">Batal</button>
-      <button id="ghSave" class="place-btn">Simpan &amp; Muat</button>
+<div id="menuScrim" class="menu-scrim hidden"></div>
+<aside id="menuDrawer" class="menu-drawer hidden" role="dialog" aria-modal="true" aria-label="Menu AL-HAZA">
+  <div class="md-head">
+    <div class="md-brand">AL-HAZA<span class="tm">TM</span></div>
+    <span class="md-sub">My Trading View</span>
+    <button id="menuCloseBtn" class="sp-close" title="Tutup (Esc)"><span data-icon="close" data-icon-size="13"></span></button>
+  </div>
+  <div class="md-body">
+    <nav class="md-rail" id="menuRail" aria-label="Bagian menu">
+      <button class="md-nav active" data-menu="data" title="Data"><span data-icon="source" data-icon-size="20"></span><span>Data</span></button>
+      <button class="md-nav" data-menu="appearance" title="Tampilan"><span data-icon="palette" data-icon-size="20"></span><span>Tampilan</span></button>
+      <button class="md-nav" data-menu="time" title="Waktu"><span data-icon="clock" data-icon-size="20"></span><span>Waktu</span></button>
+      <button class="md-nav" data-menu="help" title="Bantuan"><span data-icon="help" data-icon-size="20"></span><span>Bantuan</span></button>
+    </nav>
+    <div class="md-content">
+
+      <section class="md-section" data-menu-panel="data">
+        <h3 class="md-h">Data</h3>
+        <div class="md-card">
+          <div class="md-card-title"><span data-icon="cloud" data-icon-size="15"></span> MetaTrader 5</div>
+          <div id="mt5Status" class="mt5-status off">Memeriksa backend…</div>
+          <label class="md-label" for="mt5Path">Path terminal MT5</label>
+          <input id="mt5Path" class="md-input" placeholder="/home/…/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe" title="Boleh path Linux (…/.wine/drive_c/…) atau path Windows (C:\…); terisi otomatis bila terdeteksi" autocomplete="off">
+          <button id="mt5ConnectBtn" class="mini-btn md-btn">Hubungkan / Tes</button>
+          <label class="md-label" for="mt5Symbol">Simbol</label>
+          <input id="mt5Symbol" class="md-input" list="mt5SymbolList" placeholder="mis. XAUUSDc" autocomplete="off">
+          <datalist id="mt5SymbolList"></datalist>
+          <label class="md-label">Timeframe</label>
+          <div id="mt5TfRow" class="wl-tfrow mt5-tfrow"></div>
+          <label class="md-label">Rentang tanggal <span class="md-hint-inline" id="mt5BrokerHint"></span></label>
+          <div class="mt5-date-row"><input type="date" id="mt5From" class="md-input"><input type="date" id="mt5To" class="md-input"></div>
+          <div id="mt5Presets" class="wl-tfrow mt5-tfrow"></div>
+          <div class="mt5-actions">
+            <button id="mt5FetchBtn" class="place-btn" title="Tarik semua candle pada rentang tanggal di atas (jam broker)">Tarik Data</button>
+            <button id="mt5UpdateBtn" class="mini-btn" title="Lanjutkan dari candle terakhir yang tersimpan sampai hari ini">Perbarui ke Terbaru</button>
+          </div>
+          <button id="mt5CancelBtn" class="mini-btn danger hidden">Batalkan</button>
+          <div id="mt5Progress" class="mt5-progress hidden"><div id="mt5ProgressFill"></div></div>
+          <div id="mt5Msg" class="mt5-msg"></div>
+        </div>
+        <div class="md-card">
+          <div class="md-card-title"><span data-icon="folder" data-icon-size="15"></span> Data lokal</div>
+          <p class="md-p">Muat folder berisi file candle <code>.json</code> (struktur <code>simbol-tf/…json</code>) dari hasil tarik MT5 atau impor CSV.</p>
+          <button id="loadBtn" class="place-btn md-btn"><span data-icon="folder" data-icon-size="15"></span> Muat Folder Data</button>
+        </div>
+      </section>
+
+      <section class="md-section hidden" data-menu-panel="appearance">
+        <h3 class="md-h">Tampilan</h3>
+        <div class="md-card">
+          <div class="md-card-title"><span data-icon="palette" data-icon-size="15"></span> Tema</div>
+          <div class="theme-grid" id="themeGrid">
+          <button type="button" class="theme-swatch" data-theme="glass" data-mode="light" title="Glass Terang">
+            <span class="sw-preview sw-glass-light"></span>
+            <span class="sw-label">Glass Terang</span>
+            <span class="sw-check">✓</span>
+          </button>
+          <button type="button" class="theme-swatch" data-theme="glass" data-mode="dark" title="Glass Gelap">
+            <span class="sw-preview sw-glass-dark"></span>
+            <span class="sw-label">Glass Gelap</span>
+            <span class="sw-check">✓</span>
+          </button>
+          <button type="button" class="theme-swatch" data-theme="neumo" data-mode="light" title="Neumo Terang">
+            <span class="sw-preview sw-neumo-light"></span>
+            <span class="sw-label">Neumo Terang</span>
+            <span class="sw-check">✓</span>
+          </button>
+          <button type="button" class="theme-swatch" data-theme="neumo" data-mode="dark" title="Neumo Gelap">
+            <span class="sw-preview sw-neumo-dark"></span>
+            <span class="sw-label">Neumo Gelap</span>
+            <span class="sw-check">✓</span>
+          </button>
+          </div>
+        </div>
+        <div id="neuDepthBox" class="md-card neu-depth hidden">
+          <div class="md-card-title">Kedalaman Neumorphism</div>
+          <label class="neu-row"><span>Kedalaman</span><input type="range" id="neuDepth" min="1" max="12" step="0.5"><b id="neuDepthVal"></b></label>
+          <label class="neu-row"><span>Kelembutan</span><input type="range" id="neuBlur" min="4" max="30" step="1"><b id="neuBlurVal"></b></label>
+          <label class="neu-row"><span>Intensitas</span><input type="range" id="neuStrength" min="20" max="100" step="5"><b id="neuStrengthVal"></b></label>
+          <button id="neuReset" class="mini-btn md-btn">Reset ke Bawaan</button>
+        </div>
+      </section>
+
+      <section class="md-section hidden" data-menu-panel="time">
+        <h3 class="md-h">Waktu</h3>
+        <div class="md-card">
+          <div class="md-card-title"><span data-icon="clock" data-icon-size="15"></span> Zona waktu tampilan</div>
+          <p class="md-p">Dipakai untuk semua label waktu di chart, replay, dan riwayat. Bawaan: <b>Pontianak (WIB, UTC+7)</b>.</p>
+          <div id="tzQuick" class="wl-tfrow mt5-tfrow"></div>
+          <label class="md-label" for="tzSelect">Semua zona waktu</label>
+          <select id="tzSelect" class="md-input"></select>
+          <div id="tzInfo" class="md-info"></div>
+        </div>
+        <div class="md-card">
+          <div class="md-card-title"><span data-icon="source" data-icon-size="15"></span> Waktu server broker</div>
+          <p class="md-p">Saat menarik data dari MT5 atau impor CSV, tanggal &amp; jam dibaca dalam <b>jam server broker</b>, lalu disimpan sebagai UTC. Pilih aturan jam brokermu.</p>
+          <label class="md-radio"><input type="radio" name="brokerMode" id="brokerModeFixed" value="fixed" checked> <span><b>Tetap</b> — UTC + offset (mis. UTC+0, UTC+3)</span></label>
+          <label class="md-radio"><input type="radio" name="brokerMode" id="brokerModeDst" value="dst"> <span><b>NY-close</b> — UTC+N musim dingin, UTC+(N+1) saat DST Amerika (mis. +2 / +3)</span></label>
+          <label class="md-label" for="brokerOffset">Offset dasar (jam)</label>
+          <input id="brokerOffset" type="number" step="0.5" min="-12" max="14" class="md-input">
+          <div id="brokerPresets" class="wl-tfrow mt5-tfrow"></div>
+          <button id="brokerSaveBtn" class="place-btn md-btn">Simpan Jam Broker</button>
+          <div id="brokerNow" class="md-info"></div>
+          <p class="md-p md-note">Bandingkan jam server di MT5 (Market Watch) dengan UTC untuk menentukan offset. Perubahan hanya memengaruhi data yang ditarik atau diimpor setelahnya.</p>
+        </div>
+      </section>
+
+      <section class="md-section hidden" data-menu-panel="help">
+        <h3 class="md-h">Bantuan</h3>
+        <div class="md-card">
+          <div class="md-card-title"><span data-icon="layers" data-icon-size="15"></span> Mode</div>
+          <p class="md-p"><b>Lihat</b> (bawaan): tampilan bersih, hanya melihat chart. <b>Normal</b>: Buy / Sell / Pending pada data terbaru. <b>Backtest</b>: replay candle + Buy / Sell / Pending, hasil disimpan ke akunmu (wajib masuk).</p>
+        </div>
+        <div class="md-card">
+          <div class="md-card-title">Pintasan</div>
+          <table class="md-keys">
+            <tr><td><kbd>Esc</kbd></td><td>Tutup menu / dialog, batalkan gambar atau pilihan titik</td></tr>
+            <tr><td><kbd>Space</kbd></td><td>Play / pause replay (mode Backtest)</td></tr>
+            <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>Mundur / maju satu langkah replay</td></tr>
+            <tr><td><kbd>Delete</kbd></td><td>Hapus gambar yang dipilih</td></tr>
+            <tr><td>Scroll</td><td>Zoom ke posisi kursor</td></tr>
+            <tr><td>Seret / dobel klik</td><td>Geser chart / reset skala</td></tr>
+            <tr><td>Klik kanan</td><td>Menu chart &amp; gaya gambar</td></tr>
+          </table>
+        </div>
+      </section>
+
     </div>
-    <div class="ticket-hint">Kalau index.html ini kamu deploy lewat <b>GitHub Pages</b> di repo yang sama persis dengan folder data (btcusdc-d1, xauusdc-h1, dst), biasanya kamu <b>tidak perlu</b> isi ini — data otomatis kebaca dari folder sejajar. Isi form ini kalau file dibuka langsung dari komputer (bukan lewat server) atau di-host di tempat lain, sementara data JSON-nya tetap disimpan di GitHub. Repo harus publik.</div>
+  </div>
+</aside>
+
+<div id="modeModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Pilih mode">
+  <div class="mode-box">
+    <button id="modeCloseBtn" class="sp-close mode-close" title="Tutup (Esc)"><span data-icon="close" data-icon-size="13"></span></button>
+    <div id="modeStagePick" class="mode-stage">
+      <div class="mode-title">Pilih Mode</div>
+      <div class="mode-sub">Sekarang tampilan bersih — hanya melihat chart. Pilih cara kamu ingin bekerja:</div>
+      <div class="mode-cards">
+        <button id="modeCardBacktest" class="mode-card mc-backtest" style="--i:0">
+          <span class="mc-ic" data-icon="history" data-icon-size="28"></span>
+          <span class="mc-name">Backtest</span>
+          <span class="mc-desc">Latihan di data masa lalu dengan replay candle (sub-bar M1). Buy / Sell / Pending tersedia, hasilnya tersimpan ke akunmu.</span>
+          <span class="mc-tag mc-tag-req">Wajib akun</span>
+        </button>
+        <button id="modeCardNormal" class="mode-card mc-normal" style="--i:1">
+          <span class="mc-ic" data-icon="trendingup" data-icon-size="28"></span>
+          <span class="mc-name">Normal</span>
+          <span class="mc-desc">Trading biasa pada data terbaru: Buy, Sell, dan Pending langsung di chart. Tanpa replay.</span>
+          <span class="mc-tag">Tanpa akun</span>
+        </button>
+      </div>
+      <button id="modeViewBtn" class="mode-link hidden">Kembali ke tampilan bersih</button>
+    </div>
+    <div id="modeStageLogin" class="mode-stage hidden">
+      <div class="mode-shield"><span class="ms-ring"></span><span class="ms-ring ms-ring2"></span><span data-icon="shield" data-icon-size="44"></span></div>
+      <div class="mode-title">Masuk untuk memakai Backtest</div>
+      <div class="mode-sub">Hasil backtest (statistik + daftar trade) disimpan ke akunmu lewat cloud agar tidak hilang. Tanpa akun, hasil backtest <b>tidak bisa disimpan</b> — karena itu akun diwajibkan.</div>
+      <div id="modeLoginNote" class="mode-note hidden"></div>
+      <div class="mode-actions">
+        <button id="modeLoginBtn" class="place-btn">Masuk / Daftar</button>
+        <button id="modeLoginBackBtn" class="mini-btn">Kembali</button>
+      </div>
+      <div class="ticket-hint">Setelah berhasil masuk, mode Backtest terbuka otomatis.</div>
+    </div>
+  </div>
+</div>
+
+<div id="modeFx" class="mode-fx hidden" aria-hidden="true">
+  <div class="mfx-scan"></div>
+  <div class="mfx-text"><span id="modeFxTitle"></span><small id="modeFxSub"></small></div>
+</div>
+
+<div id="exitSaveModal" class="modal-overlay hidden">
+  <div class="modal-box">
+    <div class="modal-title"><span data-icon="cloud" data-icon-size="16"></span> Simpan hasil backtest?</div>
+    <div id="exitSaveSummary" class="exit-summary"></div>
+    <div id="exitSaveHint" class="ticket-hint"></div>
+    <div id="exitSaveStatus" class="modal-status"></div>
+    <div class="modal-actions">
+      <button id="exitCancelBtn" class="mini-btn">Batal</button>
+      <button id="exitDiscardBtn" class="mini-btn danger">Keluar tanpa Simpan</button>
+      <button id="exitSaveBtn" class="place-btn">Simpan &amp; Keluar</button>
+    </div>
   </div>
 </div>
 
