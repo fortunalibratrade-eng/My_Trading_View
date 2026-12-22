@@ -15,6 +15,7 @@
   let pickMode = false;            // pick candle to start replay from
   let pendingPickMode = false;     // pick a chart price for the pending-order ticket
   let hoverIndex = null;           // index under mouse (crosshair)
+  let hoverX = null;               // posisi X mouse (px) di canvas; crosshair mengikuti seluruh area plot
   let hoverPriceY = null;          // mouse Y (px) while hovering the chart, for the crosshair price line/tag
   let dragState = null;
   let draftOrder = null;           // pending, unconfirmed order preview shown/draggable on the chart
@@ -345,6 +346,20 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   function fmtDateFull(unixSeconds){
     const p = tzParts(unixSeconds);
     return `${p.day} ${BULAN_ID[p.month]} ${p.year}, ${p.hh}:${p.mm} ${p.name}`;
+  }
+  // Label waktu crosshair (ala TradingView): intraday "Sab 14 Des '26  23:04", D1/W1 "Sab 14 Des '26", MN "Des 2026"
+  const tzWdCache = {};
+  function fmtCrosshairTime(unixSeconds, tf){
+    const tz = displayTz;
+    const f = tzWdCache[tz] || (tzWdCache[tz] = new Intl.DateTimeFormat("id-ID", {
+      timeZone: tz, weekday: "short", hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }));
+    const o = {};
+    f.formatToParts(new Date(unixSeconds * 1000)).forEach(p => { o[p.type] = p.value; });
+    const mon = BULAN_ID[(+o.month || 1) - 1];
+    if (tf === "MN") return `${mon} ${o.year}`;
+    const base = `${String(o.weekday || "").replace(".", "")} ${+o.day} ${mon} '${String(o.year).slice(-2)}`;
+    if (tf === "D1" || tf === "W1") return base;
+    return `${base}  ${String(o.hour).padStart(2, "0")}:${String(o.minute).padStart(2, "0")}`;
   }
   function fmtAxisTime(unixSeconds, tf){
     if (!unixSeconds) return "—";
@@ -844,6 +859,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     document.querySelectorAll(".md-section").forEach(sec => sec.classList.toggle("hidden", sec.dataset.menuPanel !== name));
     el("menuDrawer").querySelector(".md-content").scrollTop = 0;
     if (name === "data" || name === "time") refreshMt5Status();
+    if (name === "data"){ const sc = getActiveScreen(); if (!el("hcSymbol").value && sc && sc.symbol) el("hcSymbol").value = sc.symbol; }
     if (name === "time") updateTimePreview();
   }
   function openMenu(section){
@@ -1763,6 +1779,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       }
       el("emptyState").classList.add("hidden");
       el("loadingOverlay").classList.add("hidden");
+      scheduleHealthCheck();
     } else {
       el("loadingOverlay").classList.add("hidden");
       el("emptyState").classList.remove("hidden");
@@ -1791,7 +1808,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
 
   async function handleFiles(e){
     const files = Array.from(e.target.files || [])
-      .filter(f => f.name.toLowerCase().endsWith(".json") && !f.name.startsWith("_"));
+      .filter(f => f.name.toLowerCase().endsWith(".json") && !(f.webkitRelativePath || f.name).split("/").some(seg => seg.startsWith("_")));
     if (files.length === 0){
       alert("Tidak ada file .json ditemukan di folder yang dipilih (termasuk di dalam subfolder).");
       return;
@@ -2496,34 +2513,37 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       drawDraftOrder(scr, priceToY, w, h, padL, padR, padT, padB, spec);
     }
 
-    // crosshair + hover readout
-    if (chartSettings.showCrosshair && hoverIndex !== null && hoverIndex >= start && hoverIndex <= end){
-      const xCenter = padL + (hoverIndex - startF + 0.5) * candleW;
+    // crosshair: mengikuti kursor di SELURUH area plot (termasuk ruang kosong di kanan), snap ke candle;
+    // label harga di sumbu kanan, label waktu di sumbu bawah (format mengikuti timeframe)
+    const plotBottom = h - padB;
+    const inPlot = hoverX !== null && hoverPriceY !== null && hoverX >= padL && hoverX <= w - padR && hoverPriceY >= padT && hoverPriceY <= plotBottom;
+    let timeTag = null;
+    if (chartSettings.showCrosshair && inPlot){
+      const si = Math.floor(startF + (hoverX - padL) / candleW);       // indeks candle di bawah kursor (boleh di luar data)
+      const xCenter = padL + (si - startF + 0.5) * candleW;
       ctx.strokeStyle = themeVar("--chart-crosshair");
       ctx.setLineDash([3,3]);
-      ctx.beginPath(); ctx.moveTo(xCenter,padT); ctx.lineTo(xCenter,h-padB); ctx.stroke();
-      if (hoverPriceY !== null){
-        ctx.beginPath(); ctx.moveTo(padL,hoverPriceY); ctx.lineTo(w-padR,hoverPriceY); ctx.stroke();
-      }
+      ctx.beginPath(); ctx.moveTo(xCenter, padT); ctx.lineTo(xCenter, plotBottom); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(padL, hoverPriceY); ctx.lineTo(w - padR, hoverPriceY); ctx.stroke();
       ctx.setLineDash([]);
-      updateOhlcReadout(d, hoverIndex, spec, lv);
+      updateOhlcReadout(d, Math.max(start, Math.min(end, si)), spec, lv);
+      const mono = getComputedStyle(document.documentElement).getPropertyValue("--mono");
 
-      // crosshair price tag on the axis (TradingView-style grey pill following the cursor)
-      if (hoverPriceY !== null){
-        const hoverPrice = yToPrice(hoverPriceY);
-        if (hoverPrice !== null){
-          const boxH = 18, boxW = padR - 4;
-          const clampedY = Math.max(4, Math.min(h-4, hoverPriceY));
-          ctx.save();
-          ctx.fillStyle = themeVar("--chart-tag-bg");
-          ctx.fillRect(w - padR + 2, clampedY - boxH/2, boxW, boxH);
-          ctx.fillStyle = themeVar("--chart-tag-text");
-          ctx.font = "bold 11px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
-          ctx.textAlign = "left";
-          ctx.fillText(fmtPrice(hoverPrice, spec.digits), w - padR + 7, clampedY + 4);
-          ctx.restore();
-        }
+      // label harga di sumbu kanan
+      const hoverPrice = yToPrice(hoverPriceY);
+      if (hoverPrice !== null){
+        const boxH = 18, boxW = padR - 4;
+        const clampedY = Math.max(4, Math.min(h-4, hoverPriceY));
+        ctx.save();
+        ctx.fillStyle = themeVar("--chart-tag-bg");
+        ctx.fillRect(w - padR + 2, clampedY - boxH/2, boxW, boxH);
+        ctx.fillStyle = themeVar("--chart-tag-text");
+        ctx.font = "bold 11px " + mono;
+        ctx.textAlign = "left";
+        ctx.fillText(fmtPrice(hoverPrice, spec.digits), w - padR + 7, clampedY + 4);
+        ctx.restore();
       }
+      timeTag = { label: fmtCrosshairTime(idxToTime(d, si), scr.timeframe), x: xCenter, mono };   // digambar setelah label sumbu
     } else {
       updateOhlcReadout(d, end, spec, lv);
     }
@@ -2535,6 +2555,21 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       const idx = start + Math.floor((end-start) * k/(labelCount-1 || 1));
       const x = padL + (idx - startF + 0.5) * candleW;
       ctx.fillText(fmtAxisTime(d.time[idx], scr.timeframe), Math.min(Math.max(x-26,padL), w-padR-70), h-8);
+    }
+
+    // label waktu crosshair di sumbu bawah (di atas label sumbu biasa)
+    if (timeTag){
+      ctx.save();
+      ctx.font = "bold 11px " + timeTag.mono;
+      ctx.textBaseline = "alphabetic"; ctx.textAlign = "left";
+      const m = ctx.measureText(timeTag.label);
+      const tw = (m && m.width) || timeTag.label.length * 7;
+      const bw = tw + 14, bx = Math.max(padL, Math.min(w - padR - bw, timeTag.x - bw / 2)), by = h - padBBase + 2;
+      ctx.fillStyle = themeVar("--chart-tag-bg");
+      ctx.fillRect(bx, by, bw, 20);
+      ctx.fillStyle = themeVar("--chart-tag-text");
+      ctx.fillText(timeTag.label, bx + 7, by + 14);
+      ctx.restore();
     }
   }
 
@@ -3700,6 +3735,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     idx = Math.max(0, Math.min(d.n - 1, idx));
     hoverIndex = idx;
     hoverPriceY = my;
+    hoverX = x + padL;
 
     const mxNow = x + padL;
 
@@ -3807,7 +3843,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     }
     requestDraw();
   });
-  chartCanvas.addEventListener("mouseleave", () => { hoverIndex = null; hoverPriceY = null; requestDraw(); });
+  chartCanvas.addEventListener("mouseleave", () => { hoverIndex = null; hoverPriceY = null; hoverX = null; requestDraw(); });
 
   chartCanvas.addEventListener("mousedown", (e) => {
     const scr = getActiveScreen();
@@ -4777,6 +4813,117 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     refreshMt5Status();
   }
 
+  /* ============================================================
+     KESEHATAN DATA: deteksi candle "loncat" (data tercampur dari penarikan dengan jam broker berbeda),
+     bersihkan, atau pindahkan data untuk ditarik ulang. Yang dibuang dicadangkan di backend/data/_removed.
+     ============================================================ */
+  let healthSymbolChecked = {}, healthTimer = null, healthLast = null;   // healthLast = {symbol, results}
+  const healthIssues = (r) => (r.jump_candles || 0) + (r.misaligned || 0);
+  function healthSummaryLines(results){
+    return Object.keys(results).sort((a, b) => TF_ORDER.indexOf(a) - TF_ORDER.indexOf(b)).map(tf => {
+      const r = results[tf];
+      const rng = r.first ? fmtDateShort(r.first) + " → " + fmtDateShort(r.last) : "—";
+      if (r.ok) return tf + ": ✓ bersih · " + r.count.toLocaleString("id-ID") + " candle · " + rng;
+      const parts = [];
+      if (r.jumps) parts.push(r.jumps + " loncatan (" + r.jump_candles + " candle)");
+      if (r.misaligned) parts.push(r.misaligned + " waktu tak selaras");
+      return tf + ": ⚠ " + parts.join(", ") + (r.samples && r.samples.length ? " · mis. " + fmtDateFull(r.samples[0]) : "");
+    });
+  }
+  function updateDataWarn(sym, results){
+    const total = Object.values(results).reduce((a, r) => a + healthIssues(r), 0);
+    healthLast = { symbol: sym, results };
+    const btn = el("dataWarnBtn");
+    btn.classList.toggle("hidden", total === 0);
+    btn.textContent = "⚠ Data loncat · " + sym;
+    btn.title = total + " candle bermasalah terdeteksi — klik untuk memeriksa & membersihkan";
+  }
+  async function healthFetch(sym, tail){
+    const res = await apiJson("/data/" + encodeURIComponent(sym) + "/check" + (tail ? "?tail=" + tail : ""));
+    return res.results || {};
+  }
+  // otomatis & ringan (20.000 candle terakhir) untuk simbol aktif, sekali per sesi
+  function scheduleHealthCheck(){
+    clearTimeout(healthTimer);
+    healthTimer = setTimeout(async () => {
+      const scr = getActiveScreen();
+      if (!scr || !scr.symbol || healthSymbolChecked[scr.symbol] || location.protocol === "file:") return;
+      healthSymbolChecked[scr.symbol] = true;
+      try{ updateDataWarn(scr.symbol, await healthFetch(scr.symbol, 20000)); }catch(err){ /* backend tidak ada: abaikan */ }
+    }, 1500);
+  }
+  function hcMsg(text, kind){
+    const b = el("hcMsg");
+    b.textContent = text;
+    b.className = "mt5-msg" + (kind ? " " + kind : "");
+  }
+  const hcSymbolValue = () => el("hcSymbol").value.trim();
+  async function hcCheck(){
+    const sym = hcSymbolValue();
+    if (!/^[A-Za-z0-9._-]{1,32}$/.test(sym)){ hcMsg("Isi simbol yang valid dulu.", "err"); return; }
+    hcMsg("Memeriksa data…");
+    try{
+      const results = await healthFetch(sym, 0);
+      if (!Object.keys(results).length){ hcMsg("Tidak ada data tersimpan untuk " + sym + ".", "warn"); return; }
+      updateDataWarn(sym, results);
+      const bad = Object.values(results).some(r => !r.ok);
+      hcMsg(healthSummaryLines(results).join("\n"), bad ? "warn" : "ok");
+      el("hcRepairBtn").disabled = !bad;
+    }catch(err){ hcMsg(err.message, "err"); }
+  }
+  // muat ulang data dari server setelah dibersihkan / dipindahkan (layar dipulihkan, TF yang hilang dilepas)
+  async function afterDataChanged(sym, removedTfs){
+    const snap = snapshotScreens();
+    (removedTfs || []).forEach(tf => { if (library[sym]) delete library[sym][tf]; });
+    if (library[sym] && !Object.keys(library[sym]).length) delete library[sym];
+    restoreScreens(snap);
+    renderWatchlist();
+    await autoLoad();
+    healthSymbolChecked = {};
+  }
+  async function hcRepair(){
+    const sym = hcSymbolValue();
+    const results = healthLast && healthLast.symbol === sym ? healthLast.results : null;
+    if (!results){ hcMsg("Klik Periksa dulu.", "warn"); return; }
+    const tfs = Object.keys(results).filter(tf => !results[tf].ok);
+    if (!tfs.length){ hcMsg("Tidak ada yang perlu dibersihkan.", "ok"); return; }
+    if (!confirm("Bersihkan " + tfs.join(", ") + " untuk " + sym + "?\n\nCandle yang melayang / tak selaras dibuang. Yang dibuang dicadangkan di backend/data/_removed (bisa dipulihkan).")) return;
+    hcMsg("Membersihkan…");
+    try{
+      const res = await apiJson("/data/" + encodeURIComponent(sym) + "/repair", "POST", { timeframes: tfs });
+      const lines = Object.keys(res.results).map(tf => tf + ": " + res.results[tf].removed + " candle dibuang" + (res.results[tf].backup ? " · cadangan " + res.results[tf].backup : ""));
+      await afterDataChanged(sym, []);
+      const after = await healthFetch(sym, 0);
+      updateDataWarn(sym, after);
+      const clean = Object.values(after).every(r => r.ok);
+      hcMsg(lines.join("\n") + "\n" + (clean ? "✓ Data sekarang bersih." : "Masih ada yang tersisa — periksa lagi."), clean ? "ok" : "warn");
+      el("hcRepairBtn").disabled = clean;
+    }catch(err){ hcMsg(err.message, "err"); }
+  }
+  async function hcDelete(){
+    const sym = hcSymbolValue();
+    const present = library[sym] ? Object.keys(library[sym]) : (healthLast && healthLast.symbol === sym ? Object.keys(healthLast.results) : []);
+    if (!present.length){ hcMsg("Tidak ada data " + sym + " yang dikenal. Klik Periksa dulu.", "warn"); return; }
+    if (!confirm("Pindahkan SEMUA data " + sym + " (" + present.join(", ") + ") ke backend/data/_removed?\n\nSetelah itu tarik ulang datanya dengan bersih lewat Tarik Data. Data lama tidak dihapus permanen.")) return;
+    hcMsg("Memindahkan…");
+    try{
+      const res = await apiJson("/data/" + encodeURIComponent(sym) + "/delete", "POST", { timeframes: present });
+      await afterDataChanged(sym, res.moved);
+      updateDataWarn(sym, {});
+      hcMsg("Dipindahkan ke _removed: " + (res.moved.join(", ") || "—") + ". Silakan Tarik Data ulang untuk " + sym + ".", "ok");
+    }catch(err){ hcMsg(err.message, "err"); }
+  }
+  function initHealth(){
+    el("hcCheckBtn").addEventListener("click", hcCheck);
+    el("hcRepairBtn").addEventListener("click", hcRepair);
+    el("hcDeleteBtn").addEventListener("click", hcDelete);
+    el("dataWarnBtn").addEventListener("click", () => {
+      openMenu("data");
+      if (healthLast) el("hcSymbol").value = healthLast.symbol;
+      hcCheck();
+    });
+  }
+
   /* ---------- Kedalaman Neumorphism: --neu-d (jarak), --neu-b (blur), --neu-k (intensitas) ---------- */
   const NEU_KEY = "alhaza_neu_depth_v1";
   const NEU_DEFAULT = { d:5, b:11, k:100 };
@@ -4885,6 +5032,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     initTimeSettings();
     initMenu();
     initModes();
+    initHealth();
     loadDrawStore("guest");
     initDrawSettings();
     setInterval(saveDrawingsIfChanged, 1500);
