@@ -126,6 +126,7 @@
 
   <div id="tabsbar">
     <div id="tabsbarInner"></div>
+    <button id="dataWarnBtn" class="data-warn hidden" title=""></button>
     <div id="ohlcLine">
       <span>O <b id="ohO">-</b></span>
       <span>H <b id="ohH">-</b></span>
@@ -397,6 +398,18 @@
           <div class="md-card-title"><span data-icon="folder" data-icon-size="15"></span> Data lokal</div>
           <p class="md-p">Muat folder berisi file candle <code>.json</code> (struktur <code>simbol-tf/…json</code>) dari hasil tarik MT5 atau impor CSV.</p>
           <button id="loadBtn" class="place-btn md-btn"><span data-icon="folder" data-icon-size="15"></span> Muat Folder Data</button>
+        </div>
+        <div class="md-card">
+          <div class="md-card-title"><span data-icon="shield" data-icon-size="15"></span> Kesehatan Data</div>
+          <p class="md-p">Periksa candle yang <b>loncat</b> (biasanya data tercampur dari penarikan dengan jam broker berbeda) lalu bersihkan. Yang dibuang dicadangkan di <code>backend/data/_removed</code>.</p>
+          <label class="md-label" for="hcSymbol">Simbol</label>
+          <input id="hcSymbol" class="md-input" list="mt5SymbolList" placeholder="mis. XAUUSDc" autocomplete="off">
+          <div class="mt5-actions">
+            <button id="hcCheckBtn" class="place-btn">Periksa</button>
+            <button id="hcRepairBtn" class="mini-btn" disabled>Bersihkan</button>
+          </div>
+          <button id="hcDeleteBtn" class="mini-btn danger md-btn" title="Pindahkan semua data simbol ke _removed supaya bisa ditarik ulang dengan bersih">Pindahkan data simbol (untuk tarik ulang)</button>
+          <div id="hcMsg" class="mt5-msg"></div>
         </div>
       </section>
 
