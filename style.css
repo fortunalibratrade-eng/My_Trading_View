@@ -1571,3 +1571,58 @@ html[data-theme="glass"] .md-card,html[data-theme="glass"] .mode-card{background
 @media (prefers-reduced-motion: reduce){
   .menu-drawer,.menu-scrim,.mode-box,.mode-card,.mode-stage,.md-section,.mode-cta,.mode-cta-arrow,.ms-ring,.mode-shield svg{animation:none !important;transition:none !important;}
 }
+
+/* ============================================================
+   DIALOG PENGATURAN GAMBAR (per tool, ala TradingView) + PANEL REPLAY
+   ============================================================ */
+#drawSettingsModal.modal-overlay{position:fixed;inset:0;background:rgba(6,8,12,.62);display:flex;align-items:center;justify-content:center;z-index:72;padding:14px;}
+#drawSettingsModal.hidden{display:none !important;}
+.ds-box{display:flex;flex-direction:column;width:min(470px,100%);max-height:92vh;background:var(--panel);border:1px solid var(--border);border-radius:14px;box-shadow:0 30px 80px rgba(0,0,0,.55);animation:mbIn .25s cubic-bezier(.2,.9,.3,1);}
+.ds-head{display:flex;align-items:center;gap:10px;padding:14px 14px 10px 18px;border-bottom:1px solid var(--border);flex:0 0 auto;}
+.ds-title{flex:1;font-size:15px;font-weight:800;letter-spacing:.2px;}
+.ds-body{flex:1 1 auto;min-height:0;overflow-y:auto;padding:10px 18px 6px;}
+.ds-row{display:flex;align-items:center;gap:12px;padding:7px 0;}
+.ds-label{flex:0 0 150px;font-size:12.5px;color:var(--text);}
+.ds-ctl{flex:1;display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;}
+.ds-row-wide .ds-label{flex:1 1 auto;}
+.ds-row-wide .ds-ctl{flex:0 0 auto;}
+.ds-sec{margin:14px 0 4px;font-size:10.5px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:var(--muted);}
+.ds-box input[type="checkbox"]{width:17px;height:17px;accent-color:var(--accent);cursor:pointer;flex:0 0 auto;}
+.ds-box input[type="color"]{width:38px;height:26px;padding:2px;border:1px solid var(--border);border-radius:6px;background:var(--panel-alt);cursor:pointer;flex:0 0 auto;}
+.ds-box input[type="range"]{flex:1 1 90px;min-width:70px;accent-color:var(--accent);cursor:pointer;}
+.ds-box select,.ds-box input[type="text"],.ds-box input[type="number"]{
+  background:var(--panel-alt);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:6px 8px;font-family:var(--mono);font-size:12px;outline:none;min-width:0;
+}
+.ds-box select:focus,.ds-box input:focus{border-color:var(--accent);}
+.ds-select{max-width:100%;}
+.ds-text{flex:1 1 120px;}
+.ds-val{font-family:var(--mono);font-size:11px;color:var(--muted);min-width:36px;text-align:right;}
+.ds-levels{display:flex;flex-direction:column;gap:5px;}
+.ds-level{display:flex;align-items:center;gap:8px;}
+.ds-level .ds-num{width:92px;}
+.ds-unit{width:12px;font-size:11px;color:var(--muted);}
+.ds-level-dim input[type="color"]{opacity:.35;}
+.ds-x{background:transparent;border:none;color:var(--muted-2);font-size:17px;line-height:1;cursor:pointer;padding:0 6px;margin-left:auto;}
+.ds-x:hover{color:var(--down);}
+.ds-addlevel{display:flex;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap;}
+.ds-addlevel .ds-num{width:110px;}
+.ds-foot{flex:0 0 auto;border-top:1px solid var(--border);padding:12px 18px 14px;display:flex;flex-direction:column;gap:10px;}
+.ds-tpl,.ds-tplname,.ds-actions{display:flex;align-items:center;gap:8px;}
+.ds-tpl .ds-select{flex:1;}
+.ds-tplname input{flex:1;}
+.ds-mini{width:auto;margin-top:0;padding:7px 11px;white-space:nowrap;}
+.ds-spacer{flex:1;}
+.ds-btn{width:auto;margin-top:0;padding:8px 20px;}
+.ds-actions .place-btn{padding:8px 26px;}
+html[data-theme="neumo"] .ds-box{background:var(--panel);border:none;box-shadow:var(--neu-raised);}
+html[data-theme="neumo"] .ds-box select,html[data-theme="neumo"] .ds-box input[type="text"],html[data-theme="neumo"] .ds-box input[type="number"]{background:var(--panel);border:none;box-shadow:var(--neu-pressed-sm);}
+html[data-theme="glass"] .ds-box{background-color:var(--panel);background-image:var(--glass-sheen);border:var(--glass-border);box-shadow:var(--glass-shadow);-webkit-backdrop-filter:blur(14px) saturate(160%);backdrop-filter:blur(14px) saturate(160%);}
+@media (max-width:560px){ .ds-label{flex-basis:110px;} }
+
+/* panel replay: header tidak mengganggu kontrol; versi kecil = langkah mundur, play, langkah maju, kecepatan, keluar */
+.replay-float.dragging{cursor:grabbing;user-select:none;}
+.replay-float.rf-minimized{width:auto;max-width:300px;}
+.replay-float.rf-minimized .rf-body{flex-wrap:wrap;}
+.replay-float.rf-minimized #stepBackBtn,
+.replay-float.rf-minimized #stepFwdBtn{display:flex;}
+.replay-float.rf-minimized #exitReplayBtn{display:inline-flex;flex:1 0 100%;justify-content:center;}
