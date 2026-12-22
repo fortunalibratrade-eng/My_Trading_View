@@ -25,7 +25,6 @@
   let tradeLineHitboxes = [];      // clickable close/cancel buttons drawn on the chart
   let chartType = "candle";        // "candle" | "line"
   let drawTool = "cursor";         // "cursor" | "trend" | "hline" | "rect"
-  const drawings = {};             // drawings[symbol] = [{id,type,p1:{t,price},p2:{t,price}}]  (t = epoch detik)
   let activeDrawingDraft = null;   // in-progress drawing while placing points
   let selectedDrawingId = null;
   let drawingDragState = null;     // {id, handle:'p1'|'p2'|'body', startPx, startPy, origP1, origP2}
@@ -62,12 +61,11 @@
      sat visually on top and swallowed clicks meant for the new one ("kekunci di
      belakang"). closeAllPopovers() below is called before any popover opens so at
      most one is ever visible. */
-  const POPOVER_IDS = ["pendingPopover", "indicatorPopover", "clearPopover", "toolStylePopover", "authPopover"];
+  const POPOVER_IDS = ["pendingPopover", "indicatorPopover", "clearPopover", "authPopover"];
   const POPOVER_TOGGLE_BTNS = {
     pendingPopover: "pendingToggleBtn",
     indicatorPopover: "indicatorToggleBtn",
     clearPopover: "clearDrawBtn",
-    toolStylePopover: "toolStyleBtn",
     authPopover: "authBtn"
   };
   function closeAllPopovers(exceptId){
@@ -164,7 +162,7 @@
     }
   }
   if (fbAuth){
-    fbAuth.onAuthStateChanged((user) => { updateAuthUI(user); onAuthChangedForMode(user); });
+    fbAuth.onAuthStateChanged((user) => { updateAuthUI(user); switchDrawAccount(user); onAuthChangedForMode(user); });
   }
   el("authBtn").addEventListener("click", (e) => {
     e.stopPropagation();
@@ -1054,6 +1052,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     stashBook(prev);
     appMode = next;
     document.body.dataset.mode = next;
+    onDrawScopeChanged();
     if (next !== "view") swapBook(next);
     if (next === "view" && !el("wlPanelBacktest").classList.contains("hidden")) closeSidePanels();
     updateModeUI();
@@ -2753,14 +2752,20 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
      ============================================================ */
   // Gambar disimpan per SIMBOL dan berjangkar WAKTU (bukan indeks candle), sehingga tetap di tempat yang benar
   // saat timeframe diganti atau data dimuat ulang, dan ikut tersimpan di browser.
+  // Gambar disimpan per AKUN (uid, atau "tamu" bila belum masuk) dan per MODE:
+  //   scope "live"     = mode Lihat + Normal (berbagi)
+  //   scope "backtest" = mode Backtest (terpisah; hilang dari tampilan di mode lain)
+  // Titik gambar berjangkar WAKTU (bukan indeks candle) supaya tetap benar saat timeframe diganti.
+  function drawScope(){ return appMode === "backtest" ? "backtest" : "live"; }
   function getDrawings(){
     const scr = getActiveScreen();
     if (!scr || !scr.symbol) return [];
-    return drawings[scr.symbol] || (drawings[scr.symbol] = []);
+    const sd = drawBag.drawings[drawScope()];
+    return sd[scr.symbol] || (sd[scr.symbol] = []);
   }
   function clearActiveDrawings(){
     const scr = getActiveScreen();
-    if (scr && scr.symbol) drawings[scr.symbol] = [];
+    if (scr && scr.symbol) drawBag.drawings[drawScope()][scr.symbol] = [];
   }
   function curData(){
     const scr = getActiveScreen();
@@ -2787,30 +2792,144 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     const d = curData(), f = xToIdxF(x);
     return d && f !== null ? idxToTime(d, f) : null;
   }
-  const DRAW_KEY = "alhaza_drawings_v1";
+  const DRAW_STORE_KEY = "alhaza_drawstore_v2";
+  const DRAW_KEY_V1 = "alhaza_drawings_v1", TOOL_DEFAULTS_KEY_V1 = "alhaza_tool_defaults_v1";   // format lama (dimigrasi ke akun tamu)
   const DRAW_TYPES = ["trend","hline","rect","fib","ray","extended"];
-  let lastDrawSave = "";
+  let drawAccount = "guest";
+  let drawBag = newDrawBag();      // data akun aktif: gambar per scope, template, bawaan per tool
+  let lastDrawSave = "", cloudPushTimer = null, drawCloudReady = false, drawCloudWarned = false;
+  function newDrawBag(){ return { updatedAt:0, drawings:{ live:{}, backtest:{} }, templates:{}, defaults:{} }; }
   function validDrawing(dr){
     const ok = (p) => p && isFinite(p.t) && isFinite(p.price);
     return !!(dr && typeof dr.id === "number" && DRAW_TYPES.includes(dr.type) && ok(dr.p1) && ok(dr.p2));
   }
-  function loadDrawings(){
+  function readDrawStore(){
+    try{ const r = JSON.parse(localStorage.getItem(DRAW_STORE_KEY) || "null"); if (r && r.v === 2 && r.accounts) return r; }catch(err){ /* rusak */ }
+    return { v:2, accounts:{} };
+  }
+  function sanitizeBag(raw){
+    const bag = newDrawBag();
+    if (!raw || typeof raw !== "object") return bag;
+    bag.updatedAt = +raw.updatedAt || 0;
+    ["live","backtest"].forEach(sc => {
+      const src = raw.drawings && raw.drawings[sc];
+      if (!src || typeof src !== "object") return;
+      Object.keys(src).forEach(sym => { if (Array.isArray(src[sym])) bag.drawings[sc][sym] = src[sym].filter(validDrawing).map(withDefaults); });
+    });
+    DRAW_TYPES.forEach(t => {
+      if (raw.templates && Array.isArray(raw.templates[t]))
+        bag.templates[t] = raw.templates[t].filter(x => x && typeof x.name === "string" && x.settings && typeof x.settings === "object")
+          .slice(0, 30).map(x => ({ name:x.name.slice(0, 40), settings: normalizeSettings(t, deepClone(x.settings)) }));
+      if (raw.defaults && raw.defaults[t] && typeof raw.defaults[t] === "object") bag.defaults[t] = raw.defaults[t];
+    });
+    return bag;
+  }
+  function serializeBag(){
+    drawBag.defaults = toolDefaults;
+    return JSON.stringify({ drawings:drawBag.drawings, templates:drawBag.templates, defaults:drawBag.defaults });
+  }
+  function applyBag(bag){
+    drawBag = bag;
+    toolDefaults = mergeDefaults(bag.defaults);
+    let maxId = 0;
+    ["live","backtest"].forEach(sc => Object.keys(bag.drawings[sc]).forEach(sym => bag.drawings[sc][sym].forEach(dr => { if (dr.id > maxId) maxId = dr.id; })));
+    if (maxId >= nextDrawingId) nextDrawingId = maxId + 1;
+    selectedDrawingId = null; activeDrawingDraft = null;
+    lastDrawSave = serializeBag();
+    requestDraw();
+  }
+  function migrateV1(){
+    const bag = newDrawBag();
     try{
-      const raw = JSON.parse(localStorage.getItem(DRAW_KEY) || "null");
-      if (!raw || raw.v !== 1 || !raw.items) return;
-      Object.keys(raw.items).forEach(sym => {
-        if (!Array.isArray(raw.items[sym])) return;
-        drawings[sym] = raw.items[sym].filter(validDrawing);
-        drawings[sym].forEach(dr => { if (dr.id >= nextDrawingId) nextDrawingId = dr.id + 1; });
-      });
-      lastDrawSave = JSON.stringify({ v:1, items: drawings });
-    }catch(err){ /* data rusak: abaikan */ }
+      const raw = JSON.parse(localStorage.getItem(DRAW_KEY_V1) || "null");
+      if (raw && raw.v === 1 && raw.items) Object.keys(raw.items).forEach(sym => { if (Array.isArray(raw.items[sym])) bag.drawings.live[sym] = raw.items[sym].filter(validDrawing); });
+      const td = JSON.parse(localStorage.getItem(TOOL_DEFAULTS_KEY_V1) || "null");
+      if (td && typeof td === "object") DRAW_TYPES.forEach(t => { if (td[t]) bag.defaults[t] = td[t]; });
+    }catch(err){ /* abaikan */ }
+    return sanitizeBag(bag);
+  }
+  function loadDrawStore(uid){
+    drawAccount = uid || "guest";
+    const raw = readDrawStore().accounts[drawAccount];
+    applyBag(raw ? sanitizeBag(raw) : (drawAccount === "guest" ? migrateV1() : newDrawBag()));
+  }
+  function writeLocalStore(json, updatedAt){
+    try{
+      const st = readDrawStore();
+      st.accounts[drawAccount] = Object.assign({ updatedAt }, JSON.parse(json));
+      localStorage.setItem(DRAW_STORE_KEY, JSON.stringify(st));
+    }catch(err){ /* penyimpanan penuh / diblokir */ }
   }
   function saveDrawingsIfChanged(){
-    const json = JSON.stringify({ v:1, items: drawings });
+    const json = serializeBag();
     if (json === lastDrawSave) return;
     lastDrawSave = json;
-    try{ localStorage.setItem(DRAW_KEY, json); }catch(err){ /* penyimpanan penuh / diblokir */ }
+    drawBag.updatedAt = Date.now();
+    writeLocalStore(json, drawBag.updatedAt);
+    scheduleCloudPush();
+  }
+  // ---- sinkron cloud: users/{uid}/settings/drawings  (butuh Security Rules; lihat README)
+  function drawCloudRef(){
+    const user = fbAuth && fbAuth.currentUser;
+    return user && fbDb ? fbDb.collection("users").doc(user.uid).collection("settings").doc("drawings") : null;
+  }
+  function drawCloudError(err){
+    drawCloudReady = false;
+    if (drawCloudWarned) return;
+    drawCloudWarned = true;
+    toast("Sinkron gambar ke cloud gagal (" + authTranslateError(err) + "). Gambar tetap tersimpan di browser ini — periksa Security Rules Firestore (lihat README).");
+  }
+  function scheduleCloudPush(){
+    if (!drawCloudReady) return;
+    clearTimeout(cloudPushTimer);
+    cloudPushTimer = setTimeout(pushDrawCloud, 2500);
+  }
+  async function pushDrawCloud(){
+    const ref = drawCloudRef();
+    if (!ref) return;
+    const json = serializeBag();
+    if (json.length > 900000){ toast("Data gambar terlalu besar untuk disinkron ke cloud (batas ~1 MB) — hapus sebagian gambar."); return; }
+    try{ await ref.set({ json, updatedAt: drawBag.updatedAt || Date.now() }); }
+    catch(err){ drawCloudError(err); }
+  }
+  function bagHasData(){
+    return DRAW_TYPES.some(t => (drawBag.templates[t] || []).length || drawBag.defaults[t]) ||
+      ["live","backtest"].some(sc => Object.keys(drawBag.drawings[sc]).some(sym => drawBag.drawings[sc][sym].length));
+  }
+  async function pullDrawCloud(){
+    const ref = drawCloudRef();
+    if (!ref) return;
+    try{
+      const snap = await ref.get();
+      if (snap.exists){
+        const d = snap.data(), cloudAt = +d.updatedAt || 0;
+        if (cloudAt > drawBag.updatedAt){
+          const bag = sanitizeBag(JSON.parse(d.json));
+          bag.updatedAt = cloudAt;
+          applyBag(bag);
+          writeLocalStore(serializeBag(), cloudAt);
+        } else if (cloudAt < drawBag.updatedAt){
+          drawCloudReady = true; await pushDrawCloud();
+        }
+      } else if (bagHasData()){
+        drawCloudReady = true; await pushDrawCloud();
+      }
+      drawCloudReady = true;
+    }catch(err){ drawCloudError(err); }
+  }
+  // ganti akun (login / logout): simpan akun lama, muat data akun baru
+  function switchDrawAccount(user){
+    saveDrawingsIfChanged();
+    clearTimeout(cloudPushTimer);
+    drawCloudReady = false; drawCloudWarned = false;
+    loadDrawStore(user ? user.uid : "guest");
+    if (user) pullDrawCloud();
+  }
+  function onDrawScopeChanged(){   // pindah mode: seleksi/draf/dialog gambar tidak ikut terbawa
+    selectedDrawingId = null; activeDrawingDraft = null;
+    if (dsState) dsCancel();
+    if (drawTool !== "cursor") setDrawTool("cursor");
+    requestDraw();
   }
   function setDrawTool(tool){
     drawTool = tool;
@@ -2988,217 +3107,230 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     el("ctxUpColor").value = chartSettings.upColor;
     el("ctxDownColor").value = chartSettings.downColor;
     el("ctxDeleteDrawing").classList.toggle("hidden", !ctxMenuTarget);
-    syncDrawStyleSection();
+    el("ctxDrawSettings").classList.toggle("hidden", !ctxMenuTarget);
   }
 
-  /* ---------- "Gaya Gambar" (drawing style) section — color/width/dash/fill for the
-     drawing currently targeted by the context menu, plus a full Fibonacci level editor. */
-  function currentCtxDrawing(){
-    return ctxMenuTarget ? getDrawings().find(d => d.id === ctxMenuTarget.drawingId) : null;
+  /* ============================================================
+     PENGATURAN GAMBAR — dialog per tool (ala TradingView) + TEMPLATE
+     Dibuka lewat: dobel-klik gambar, klik-kanan > Pengaturan Gambar…, atau ikon gerigi di toolbar
+     (gambar terpilih = pengaturan gambar itu; tool aktif = pengaturan bawaan tool itu).
+     ============================================================ */
+  const WIDTH_OPTS = [[1,"Tipis"],[1.4,"Normal"],[2,"Tebal"],[3,"Sangat tebal"],[4,"Ekstra tebal"]];
+  const STYLE_OPTS = [["solid","Solid"],["dashed","Putus-putus"],["dotted","Titik-titik"]];
+  const H_OPTS = [["left","Kiri"],["center","Tengah"],["right","Kanan"]];
+  const V_OPTS = [["top","Atas"],["middle","Tengah"],["bottom","Bawah"]];
+  const FONT_OPTS = [10,11,12,13,14,16,18,20,24].map(v => [v, String(v)]);
+  const FIB_EXTRA_COLORS = ["#9c27b0","#e91e63","#00bcd4","#8bc34a","#ffc107"];
+  let dsState = null;      // {type, mode:"drawing"|"defaults", target, work, snapshot, tplName}
+  const escAttr = (v) => String(v === undefined || v === null ? "" : v).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;");
+  const dsSel = (k, opts, val) => `<select class="ds-select" data-k="${k}" data-t="${typeof opts[0][0] === "number" ? "num" : "str"}">` +
+    opts.map(([v, l]) => `<option value="${v}"${String(v) === String(val) ? " selected" : ""}>${l}</option>`).join("") + "</select>";
+  const dsChk = (k, val) => `<input type="checkbox" data-k="${k}"${val ? " checked" : ""}>`;
+  const dsColor = (k, val) => `<input type="color" data-k="${k}" value="${escAttr(/^#[0-9a-f]{6}$/i.test(val || "") ? val : DRAW_DEFAULT_COLOR)}">`;
+  const dsRange = (k, val) => `<input type="range" min="0" max="100" step="1" data-k="${k}" data-t="num" value="${+val || 0}"><b class="ds-val" data-valfor="${k}">${+val || 0}%</b>`;
+  const dsRow = (label, inner, cls) => `<div class="ds-row${cls ? " " + cls : ""}"><span class="ds-label">${label}</span><div class="ds-ctl">${inner}</div></div>`;
+  const fmtLv = (v, pct) => String(+((pct ? v * 100 : v)).toFixed(3));
+
+  function dsLevelsHtml(s){
+    const pct = s.levelMode === "percent";
+    const rows = s.levels.map((lv, i) => `<div class="ds-level${s.oneColor ? " ds-level-dim" : ""}">
+      <input type="checkbox" data-lv="${i}" data-lf="enabled"${lv.enabled !== false ? " checked" : ""}>
+      <input type="number" class="ds-num" step="any" data-lv="${i}" data-lf="value" value="${fmtLv(lv.value, pct)}">
+      <span class="ds-unit">${pct ? "%" : ""}</span>
+      <input type="color" data-lv="${i}" data-lf="color" value="${escAttr(/^#[0-9a-f]{6}$/i.test(lv.color || "") ? lv.color : "#787b86")}">
+      <button type="button" class="ds-x" data-act="dellevel" data-i="${i}" title="Hapus level">×</button></div>`).join("");
+    return `<div class="ds-sec">Level</div><div class="ds-levels">${rows}</div>
+      <div class="ds-addlevel"><input type="number" step="any" id="dsAddLevelInput" class="ds-num" placeholder="${pct ? "mis. 161.8" : "mis. 1.618"}">
+        <button type="button" class="mini-btn ds-mini" data-act="addlevel">+ Tambah level</button>
+        <button type="button" class="mini-btn ds-mini" data-act="resetlevels">Reset level</button></div>`;
   }
-  function syncDrawStyleSection(){
-    const target = currentCtxDrawing();
-    const section = el("ctxDrawStyleSection");
-    const sep = el("ctxDrawStyleSep");
-    if (!target){
-      section.classList.add("hidden");
-      sep.classList.add("hidden");
+  function dsBodyHtml(type, s){
+    const line = dsRow("Garis", dsSel("width", WIDTH_OPTS, s.width) + dsSel("lineStyle", STYLE_OPTS, s.lineStyle));
+    if (type === "trend") return dsRow("Warna", dsColor("color", s.color)) + line +
+      dsRow("Perpanjang kiri", dsChk("extendLeft", s.extendLeft)) + dsRow("Perpanjang kanan", dsChk("extendRight", s.extendRight)) +
+      dsRow("Tampilkan harga ujung", dsChk("showPrice", s.showPrice));
+    if (type === "ray" || type === "extended") return dsRow("Warna", dsColor("color", s.color)) + line + dsRow("Tampilkan harga ujung", dsChk("showPrice", s.showPrice));
+    if (type === "hline") return dsRow("Warna", dsColor("color", s.color)) + line + dsRow("Tampilkan harga", dsChk("showPrice", s.showPrice)) +
+      dsRow("Teks", `<input type="text" class="ds-text" data-k="text" data-t="str" maxlength="40" placeholder="Teks di garis…" value="${escAttr(s.text)}">`) +
+      dsRow("Posisi teks", dsSel("textH", H_OPTS, s.textH));
+    if (type === "rect") return dsRow("Garis tepi", dsChk("border", s.border) + dsColor("color", s.color)) + line +
+      dsRow("Latar", dsChk("fill", s.fill) + dsColor("fillColor", s.fillColor)) +
+      dsRow("Transparansi latar", dsRange("fillOpacity", s.fillOpacity));
+    // fibonacci — sama seperti dialog TradingView
+    return dsRow("Gunakan satu warna", dsChk("oneColor", s.oneColor) + dsColor("color", s.color)) + line +
+      dsRow("Latar", dsChk("fill", s.fill) + dsRange("fillOpacity", s.fillOpacity)) +
+      dsRow("Membalik", dsChk("reverse", s.reverse)) +
+      dsRow("Harga", dsChk("showPrice", s.showPrice)) +
+      dsRow("Level-Level", dsChk("showLevels", s.showLevels) + dsSel("levelMode", [["percent","Persen"],["value","Nilai"]], s.levelMode)) +
+      dsRow("Label", dsSel("labelH", H_OPTS, s.labelH) + dsSel("labelV", V_OPTS, s.labelV)) +
+      dsRow("Teks", dsChk("showText", s.showText) + `<input type="text" class="ds-text" data-k="text" data-t="str" maxlength="40" placeholder="Teks…" value="${escAttr(s.text)}">`) +
+      dsRow("Posisi teks", dsSel("textH", H_OPTS, s.textH) + dsSel("textV", V_OPTS, s.textV)) +
+      dsRow("Ukuran font", dsSel("fontSize", FONT_OPTS, s.fontSize)) +
+      dsRow("Perpanjang garis", dsChk("extendRight", s.extendRight)) +
+      dsRow("Level fib berbasis skala log", dsChk("logScale", s.logScale), "ds-row-wide") +
+      dsLevelsHtml(s);
+  }
+  function renderDsTemplates(selected){
+    const list = drawBag.templates[dsState.type] || [], sel = el("dsTemplate");
+    sel.innerHTML = "";
+    const o0 = document.createElement("option"); o0.value = ""; o0.textContent = list.length ? "Template…" : "Template (belum ada)"; sel.appendChild(o0);
+    list.forEach(t => { const o = document.createElement("option"); o.value = t.name; o.textContent = t.name; sel.appendChild(o); });
+    sel.value = selected || "";
+  }
+  function renderDsBody(){
+    if (!dsState) return;
+    const label = DRAW_LABELS[dsState.type] || dsState.type;
+    el("dsTitle").textContent = dsState.mode === "defaults" ? "Pengaturan bawaan — " + label : label + " — Pengaturan";
+    el("dsBody").innerHTML = dsBodyHtml(dsState.type, dsState.work);
+    el("dsDefaultBtn").classList.toggle("hidden", dsState.mode === "defaults");
+    renderDsTemplates(dsState.tplName);
+  }
+  function showDrawSettings(){
+    el("dsTplNameRow").classList.add("hidden");
+    renderDsBody();
+    el("drawSettingsModal").classList.remove("hidden");
+    requestDraw();
+  }
+  function openDrawSettings(id){
+    const dr = getDrawings().find(x => x.id === id);
+    if (!dr) return;
+    withDefaults(dr);
+    selectedDrawingId = id;
+    dsState = { type: dr.type, mode: "drawing", target: dr, work: dr, snapshot: pickSettings(dr, dr.type), tplName: "" };
+    showDrawSettings();
+  }
+  function openToolDefaults(type){
+    dsState = { type, mode: "defaults", target: null, work: deepClone(toolDefaults[type]), snapshot: null, tplName: "" };
+    showDrawSettings();
+  }
+  function closeDrawSettings(){
+    dsState = null;
+    el("drawSettingsModal").classList.add("hidden");
+    requestDraw();
+  }
+  function dsCancel(){
+    if (dsState && dsState.mode === "drawing") applySettings(dsState.target, dsState.snapshot, dsState.type);
+    closeDrawSettings();
+  }
+  function dsOk(){
+    if (!dsState) return;
+    if (dsState.mode === "defaults") toolDefaults[dsState.type] = pickSettings(dsState.work, dsState.type);
+    closeDrawSettings();
+    saveDrawingsIfChanged();
+  }
+  function dsOnInput(e){
+    const t = e.target;
+    if (!dsState || !t || !t.dataset) return;
+    const w = dsState.work;
+    if (t.dataset.lv !== undefined){            // baris level Fibonacci
+      const lv = w.levels[+t.dataset.lv];
+      if (!lv) return;
+      const f = t.dataset.lf;
+      if (f === "enabled") lv.enabled = !!t.checked;
+      else if (f === "color") lv.color = t.value;
+      else if (f === "value"){ const x = parseFloat(t.value); if (!isFinite(x)) return; lv.value = w.levelMode === "percent" ? x / 100 : x; }
+      requestDraw();
       return;
     }
-    section.classList.remove("hidden");
-    sep.classList.remove("hidden");
-    const isFib = target.type === "fib";
-    const isRect = target.type === "rect";
-    const typeLabel = DRAW_LABELS[target.type] || "Trend Line";
-    el("ctxDrawStyleTitle").textContent = "Gaya Gambar — " + typeLabel;
-
-    el("ctxDrawColorRow").classList.toggle("hidden", isFib);
-    el("ctxDrawWidthRow").classList.toggle("hidden", isFib);
-    el("ctxDrawDashedRow").classList.toggle("hidden", isFib);
-    if (!isFib){
-      el("ctxDrawColor").value = target.color || DRAW_DEFAULT_COLOR;
-      el("ctxDrawWidth").value = String(target.width || 1.4);
-      el("ctxDrawDashed").checked = !!target.dashed;
-    }
-
-    el("ctxRectFillRow").classList.toggle("hidden", !isRect);
-    el("ctxRectFillColorRow").classList.toggle("hidden", !isRect || target.fill === false);
-    if (isRect){
-      el("ctxRectFillChk").checked = target.fill !== false;
-      el("ctxRectFillColor").value = target.fillColor || target.color || DRAW_DEFAULT_COLOR;
-    }
-
-    el("ctxFibExtra").classList.toggle("hidden", !isFib);
-    if (isFib){
-      el("ctxFibExtend").checked = !!target.extend;
-      el("ctxFibFill").checked = target.fill !== false;
-      el("ctxFibLabels").checked = target.showLabels !== false;
-      renderFibLevelEditor(target);
-    }
-  }
-  function renderFibLevelEditor(target){
-    if (!target.levels) target.levels = defaultFibLevels();
-    const wrap = el("ctxFibLevelList");
-    wrap.innerHTML = target.levels.map((lv, i) => `
-      <div class="fib-level-row" data-idx="${i}">
-        <input type="checkbox" class="fib-en" ${lv.enabled !== false ? "checked" : ""} title="Tampilkan level ini">
-        <input type="number" step="0.001" value="${lv.value}" title="Rasio (contoh: 0.618)">
-        <input type="color" value="${lv.color || '#787b86'}">
-        <button class="fib-del" title="Hapus level">${iconSvg("close",11)}</button>
-      </div>`).join("");
-    wrap.querySelectorAll(".fib-level-row").forEach(row => {
-      const i = parseInt(row.dataset.idx, 10);
-      row.querySelector(".fib-en").addEventListener("change", (e) => { target.levels[i].enabled = e.target.checked; requestDraw(); });
-      row.querySelector('input[type="number"]').addEventListener("input", (e) => {
-        const v = parseFloat(e.target.value);
-        if (!isNaN(v)){ target.levels[i].value = v; requestDraw(); }
-      });
-      row.querySelector('input[type="color"]').addEventListener("input", (e) => { target.levels[i].color = e.target.value; requestDraw(); });
-      row.querySelector(".fib-del").addEventListener("click", () => {
-        target.levels.splice(i,1);
-        renderFibLevelEditor(target);
-        requestDraw();
-      });
-    });
-  }
-  el("ctxDrawColor").addEventListener("input", () => { const t=currentCtxDrawing(); if(!t) return; t.color = el("ctxDrawColor").value; requestDraw(); });
-  el("ctxDrawWidth").addEventListener("change", () => { const t=currentCtxDrawing(); if(!t) return; t.width = parseFloat(el("ctxDrawWidth").value) || 1.4; requestDraw(); });
-  el("ctxDrawDashed").addEventListener("change", () => { const t=currentCtxDrawing(); if(!t) return; t.dashed = el("ctxDrawDashed").checked; requestDraw(); });
-  el("ctxRectFillChk").addEventListener("change", () => {
-    const t = currentCtxDrawing(); if (!t) return;
-    t.fill = el("ctxRectFillChk").checked;
-    el("ctxRectFillColorRow").classList.toggle("hidden", !t.fill);
+    const k = t.dataset.k;
+    if (!k) return;
+    let v;
+    if (t.type === "checkbox") v = !!t.checked;
+    else if (t.dataset.t === "num") v = parseFloat(t.value);
+    else v = t.value;
+    if (typeof v === "number" && !isFinite(v)) return;
+    w[k] = v;
+    if (t.type === "range") el("dsBody").querySelectorAll('[data-valfor="' + k + '"]').forEach(b => { b.textContent = v + "%"; });
+    if (k === "levelMode" || k === "oneColor") renderDsBody();   // satuan / peredupan warna level berubah
     requestDraw();
-  });
-  el("ctxRectFillColor").addEventListener("input", () => { const t=currentCtxDrawing(); if(!t) return; t.fillColor = el("ctxRectFillColor").value; requestDraw(); });
-  el("ctxFibExtend").addEventListener("change", () => { const t=currentCtxDrawing(); if(!t) return; t.extend = el("ctxFibExtend").checked; requestDraw(); });
-  el("ctxFibFill").addEventListener("change", () => { const t=currentCtxDrawing(); if(!t) return; t.fill = el("ctxFibFill").checked; requestDraw(); });
-  el("ctxFibLabels").addEventListener("change", () => { const t=currentCtxDrawing(); if(!t) return; t.showLabels = el("ctxFibLabels").checked; requestDraw(); });
-  el("ctxFibAddLevel").addEventListener("click", () => {
-    const t = currentCtxDrawing(); if (!t) return;
-    if (!t.levels) t.levels = defaultFibLevels();
-    t.levels.push({ value: 1.618, color: "#9b59b6", enabled: true });
-    renderFibLevelEditor(t);
+  }
+  function dsOnClick(e){
+    const t = e.target, act = t && t.dataset && t.dataset.act;
+    if (!act || !dsState) return;
+    const w = dsState.work;
+    if (act === "dellevel") w.levels.splice(+t.dataset.i, 1);
+    else if (act === "resetlevels") w.levels = defaultFibLevels();
+    else if (act === "addlevel"){
+      const x = parseFloat(el("dsAddLevelInput").value);
+      if (!isFinite(x)){ toast("Isi angka level dulu."); return; }
+      const ratio = w.levelMode === "percent" ? x / 100 : x;
+      if (w.levels.some(l => Math.abs(l.value - ratio) < 1e-9)){ toast("Level itu sudah ada."); return; }
+      if (w.levels.length >= 30){ toast("Maksimal 30 level."); return; }
+      w.levels.push({ value: ratio, color: FIB_EXTRA_COLORS[w.levels.length % FIB_EXTRA_COLORS.length], enabled: true });
+      w.levels.sort((a, b) => a.value - b.value);
+    }
+    renderDsBody();
     requestDraw();
-  });
-  el("ctxFibResetLevels").addEventListener("click", () => {
-    const t = currentCtxDrawing(); if (!t) return;
-    t.levels = defaultFibLevels();
-    renderFibLevelEditor(t);
+  }
+  function dsTemplateChanged(){
+    const name = el("dsTemplate").value;
+    dsState.tplName = name;
+    if (!name) return;
+    const tpl = (drawBag.templates[dsState.type] || []).find(x => x.name === name);
+    if (!tpl) return;
+    applySettings(dsState.work, tpl.settings, dsState.type);
+    renderDsBody();
     requestDraw();
-  });
-
-  /* ---------- toolbar "Atur Gaya Gambar" popover — edits toolDefaults[type],
-     i.e. the style used for the NEXT drawing of that type. Existing drawings
-     are untouched; right-click still edits those one at a time. */
-  function toolStyleTypeLabel(type){
-    return DRAW_LABELS[type] || "Trend Line";
   }
-  function renderToolStyleFibLevels(target){
-    if (!target.levels) target.levels = defaultFibLevels();
-    const wrap = el("tsFibLevelList");
-    wrap.innerHTML = target.levels.map((lv, i) => `
-      <div class="fib-level-row" data-idx="${i}">
-        <input type="checkbox" class="fib-en" ${lv.enabled !== false ? "checked" : ""} title="Tampilkan level ini">
-        <input type="number" step="0.001" value="${lv.value}" title="Rasio (contoh: 0.618)">
-        <input type="color" value="${lv.color || '#787b86'}">
-        <button class="fib-del" title="Hapus level">${iconSvg("close",11)}</button>
-      </div>`).join("");
-    wrap.querySelectorAll(".fib-level-row").forEach(row => {
-      const i = parseInt(row.dataset.idx, 10);
-      row.querySelector(".fib-en").addEventListener("change", (e) => { target.levels[i].enabled = e.target.checked; saveToolDefaults(); });
-      row.querySelector('input[type="number"]').addEventListener("input", (e) => {
-        const v = parseFloat(e.target.value);
-        if (!isNaN(v)){ target.levels[i].value = v; saveToolDefaults(); }
-      });
-      row.querySelector('input[type="color"]').addEventListener("input", (e) => { target.levels[i].color = e.target.value; saveToolDefaults(); });
-      row.querySelector(".fib-del").addEventListener("click", () => {
-        target.levels.splice(i,1);
-        renderToolStyleFibLevels(target);
-        saveToolDefaults();
-      });
-    });
+  function dsSaveTemplate(){
+    const name = el("dsTplName").value.trim().slice(0, 40);
+    if (!name){ toast("Isi nama template dulu."); return; }
+    const list = drawBag.templates[dsState.type] = drawBag.templates[dsState.type] || [];
+    const i = list.findIndex(x => x.name.toLowerCase() === name.toLowerCase());
+    const entry = { name, settings: pickSettings(dsState.work, dsState.type) };
+    if (i >= 0) list[i] = entry;
+    else { if (list.length >= 30){ toast("Maksimal 30 template per tool."); return; } list.push(entry); }
+    dsState.tplName = name;
+    el("dsTplNameRow").classList.add("hidden");
+    renderDsTemplates(name);
+    saveDrawingsIfChanged();
+    toast("Template \"" + name + "\" tersimpan.");
   }
-  function syncToolStylePopover(){
-    const type = drawTool;
-    const target = toolDefaults[type];
-    if (!target) return; // cursor tool has no configurable style
-    el("toolStyleTitle").textContent = "Gaya Gambar — " + toolStyleTypeLabel(type);
-    const isFib = type === "fib";
-    const isRect = type === "rect";
-
-    el("tsColorRow").classList.toggle("hidden", isFib);
-    el("tsWidthRow").classList.toggle("hidden", isFib);
-    el("tsDashedRow").classList.toggle("hidden", isFib);
-    if (!isFib){
-      el("tsColor").value = target.color || DRAW_DEFAULT_COLOR;
-      el("tsWidth").value = String(target.width || 1.4);
-      el("tsDashed").checked = !!target.dashed;
-    }
-
-    el("tsRectFillRow").classList.toggle("hidden", !isRect);
-    el("tsRectFillColorRow").classList.toggle("hidden", !isRect || target.fill === false);
-    if (isRect){
-      el("tsRectFillChk").checked = target.fill !== false;
-      el("tsRectFillColor").value = target.fillColor || target.color || DRAW_DEFAULT_COLOR;
-    }
-
-    el("tsFibExtra").classList.toggle("hidden", !isFib);
-    if (isFib){
-      el("tsFibExtend").checked = !!target.extend;
-      el("tsFibFill").checked = target.fill !== false;
-      el("tsFibLabels").checked = target.showLabels !== false;
-      renderToolStyleFibLevels(target);
-    }
+  function dsDeleteTemplate(){
+    const name = el("dsTemplate").value;
+    if (!name){ toast("Pilih template yang ingin dihapus."); return; }
+    const list = drawBag.templates[dsState.type] || [];
+    drawBag.templates[dsState.type] = list.filter(x => x.name !== name);
+    dsState.tplName = "";
+    renderDsTemplates("");
+    saveDrawingsIfChanged();
+    toast("Template \"" + name + "\" dihapus.");
   }
-  el("tsColor").addEventListener("input", () => { const t=toolDefaults[drawTool]; if(!t) return; t.color = el("tsColor").value; saveToolDefaults(); });
-  el("tsWidth").addEventListener("change", () => { const t=toolDefaults[drawTool]; if(!t) return; t.width = parseFloat(el("tsWidth").value) || 1.4; saveToolDefaults(); });
-  el("tsDashed").addEventListener("change", () => { const t=toolDefaults[drawTool]; if(!t) return; t.dashed = el("tsDashed").checked; saveToolDefaults(); });
-  el("tsRectFillChk").addEventListener("change", () => {
-    const t = toolDefaults[drawTool]; if (!t) return;
-    t.fill = el("tsRectFillChk").checked;
-    el("tsRectFillColorRow").classList.toggle("hidden", !t.fill);
-    saveToolDefaults();
-  });
-  el("tsRectFillColor").addEventListener("input", () => { const t=toolDefaults[drawTool]; if(!t) return; t.fillColor = el("tsRectFillColor").value; saveToolDefaults(); });
-  el("tsFibExtend").addEventListener("change", () => { toolDefaults.fib.extend = el("tsFibExtend").checked; saveToolDefaults(); });
-  el("tsFibFill").addEventListener("change", () => { toolDefaults.fib.fill = el("tsFibFill").checked; saveToolDefaults(); });
-  el("tsFibLabels").addEventListener("change", () => { toolDefaults.fib.showLabels = el("tsFibLabels").checked; saveToolDefaults(); });
-  el("tsFibAddLevel").addEventListener("click", () => {
-    const t = toolDefaults.fib;
-    if (!t.levels) t.levels = defaultFibLevels();
-    t.levels.push({ value: 1.618, color: "#9b59b6", enabled: true });
-    renderToolStyleFibLevels(t);
-    saveToolDefaults();
-  });
-  el("tsFibResetLevels").addEventListener("click", () => {
-    toolDefaults.fib.levels = defaultFibLevels();
-    renderToolStyleFibLevels(toolDefaults.fib);
-    saveToolDefaults();
-  });
   function refreshToolStyleBtn(){
-    const btn = el("toolStyleBtn");
-    const hasStyle = drawTool !== "cursor" && !!toolDefaults[drawTool];
-    btn.disabled = !hasStyle;
-    btn.title = hasStyle ? "Atur Gaya Gambar — " + toolStyleTypeLabel(drawTool) : "Pilih tool gambar dulu";
-    if (!hasStyle) el("toolStylePopover").classList.add("hidden");
-    else if (!el("toolStylePopover").classList.contains("hidden")) syncToolStylePopover();
+    el("toolStyleBtn").title = drawTool !== "cursor" ? "Pengaturan bawaan — " + (DRAW_LABELS[drawTool] || drawTool) : "Pengaturan gambar (klik gambar atau pilih tool dulu)";
   }
-  el("toolStyleBtn").addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (el("toolStyleBtn").disabled) return;
-    const pop = el("toolStylePopover");
-    const willOpen = pop.classList.contains("hidden");
-    closeAllPopovers("toolStylePopover");
-    if (willOpen) syncToolStylePopover();
-    pop.classList.toggle("hidden");
-  });
-  document.addEventListener("click", (e) => {
-    const pop = el("toolStylePopover");
-    if (pop.classList.contains("hidden")) return;
-    if (e.target.closest("#toolStylePopover") || e.target.closest("#toolStyleBtn")) return;
-    pop.classList.add("hidden");
-  });
+  function initDrawSettings(){
+    el("dsBody").addEventListener("input", dsOnInput);
+    el("dsBody").addEventListener("change", dsOnInput);
+    el("dsBody").addEventListener("click", dsOnClick);
+    el("dsOkBtn").addEventListener("click", dsOk);
+    el("dsCancelBtn").addEventListener("click", dsCancel);
+    el("dsCloseBtn").addEventListener("click", dsCancel);
+    el("drawSettingsModal").addEventListener("mousedown", (e) => { if (e.target === el("drawSettingsModal")) dsCancel(); });
+    el("dsDefaultBtn").addEventListener("click", () => {
+      if (!dsState) return;
+      toolDefaults[dsState.type] = pickSettings(dsState.work, dsState.type);
+      saveDrawingsIfChanged();
+      toast("Dijadikan bawaan untuk " + (DRAW_LABELS[dsState.type] || "tool ini") + " baru.");
+    });
+    el("dsTemplate").addEventListener("change", dsTemplateChanged);
+    el("dsTplSave").addEventListener("click", () => { el("dsTplNameRow").classList.remove("hidden"); el("dsTplName").value = dsState ? dsState.tplName : ""; el("dsTplName").focus(); });
+    el("dsTplCancel").addEventListener("click", () => el("dsTplNameRow").classList.add("hidden"));
+    el("dsTplConfirm").addEventListener("click", dsSaveTemplate);
+    el("dsTplName").addEventListener("keydown", (e) => { if (e.key === "Enter"){ e.preventDefault(); dsSaveTemplate(); } });
+    el("dsTplDel").addEventListener("click", dsDeleteTemplate);
+    el("ctxDrawSettings").addEventListener("click", () => {
+      const id = ctxMenuTarget ? ctxMenuTarget.drawingId : null;
+      closeContextMenu();
+      if (id !== null) openDrawSettings(id);
+    });
+    el("toolStyleBtn").addEventListener("click", () => {
+      if (selectedDrawingId !== null && getDrawings().some(d => d.id === selectedDrawingId)) openDrawSettings(selectedDrawingId);
+      else if (drawTool !== "cursor" && toolDefaults[drawTool]) openToolDefaults(drawTool);
+      else toast("Klik sebuah gambar, atau pilih tool gambar dulu, untuk membuka pengaturannya.");
+    });
+    refreshToolStyleBtn();
+  }
 
   function openContextMenu(clientX, clientY){
     syncCtxMenuState();
@@ -3310,55 +3442,80 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   function defaultFibLevels(){
     return FIB_LEVELS.map((v,i) => ({ value: v, color: FIB_COLORS[i % FIB_COLORS.length], enabled: true }));
   }
+  // Pengaturan lengkap tiap tool (semua yang bisa diubah lewat dialog). Menjadi bawaan gambar baru.
   function factoryToolDefaults(){
+    const line = (extra) => Object.assign({ color: DRAW_DEFAULT_COLOR, width: 1.4, lineStyle: "solid" }, extra);
     return {
-      fib:   { color: DRAW_DEFAULT_COLOR, width: 1.4, levels: defaultFibLevels(), extend:false, fill:true, showLabels:true },
-      rect:  { color: DRAW_DEFAULT_COLOR, width: 1.4, dashed:false, fill:true, fillColor: DRAW_DEFAULT_COLOR },
-      hline: { color: DRAW_DEFAULT_COLOR, width: 1.4, dashed:true },
-      trend: { color: DRAW_DEFAULT_COLOR, width: 1.4, dashed:false },
-      ray: { color: DRAW_DEFAULT_COLOR, width: 1.4, dashed:false },
-      extended: { color: DRAW_DEFAULT_COLOR, width: 1.4, dashed:false }
+      trend:    line({ extendLeft:false, extendRight:false, showPrice:false }),
+      ray:      line({ showPrice:false }),
+      extended: line({ showPrice:false }),
+      hline:    line({ lineStyle:"dashed", showPrice:true, text:"", textH:"right" }),
+      rect:     line({ border:true, fill:true, fillColor: DRAW_DEFAULT_COLOR, fillOpacity:12 }),
+      fib:      line({ levels: defaultFibLevels(), oneColor:false, fill:true, fillOpacity:12, reverse:false, showPrice:true,
+                       showLevels:true, levelMode:"percent", labelH:"left", labelV:"middle", showText:false, text:"",
+                       textH:"center", textV:"middle", fontSize:12, logScale:false, extendRight:false })
     };
   }
-  /* ---------- per-tool default style, editable from the toolbar's "Atur Gaya
-     Gambar" popover (gear icon next to Fib). Persisted so every NEW trend
-     line / h-line / rectangle / Fibonacci picks up the last style the user
-     configured, instead of always resetting to the hardcoded blue default.
-     Existing drawings are untouched — right-click still edits those one by one. */
-  const TOOL_DEFAULTS_KEY = "alhaza_tool_defaults_v1";
-  function loadToolDefaults(){
+  function deepClone(obj){ return JSON.parse(JSON.stringify(obj)); }
+  let toolDefaults = factoryToolDefaults();
+  // Rapikan pengaturan lama (dashed/extend/showLabels) & lengkapi field yang belum ada.
+  function normalizeSettings(type, o){
+    if (o.lineStyle === undefined && o.dashed !== undefined) o.lineStyle = o.dashed ? "dashed" : "solid";
+    delete o.dashed;
+    if (o.extend !== undefined){ if (o.extendRight === undefined) o.extendRight = !!o.extend; delete o.extend; }
+    if (o.showLabels !== undefined){ if (o.showLevels === undefined) o.showLevels = o.showLabels !== false; delete o.showLabels; }
+    const base = (factoryToolDefaults()[type]) || {};
+    Object.keys(base).forEach(k => { if (o[k] === undefined) o[k] = deepClone(base[k]); });
+    if (type === "fib" && (!Array.isArray(o.levels) || !o.levels.length)) o.levels = defaultFibLevels();
+    o.width = isFinite(+o.width) && +o.width > 0 ? +o.width : 1.4;
+    if (!["solid","dashed","dotted"].includes(o.lineStyle)) o.lineStyle = "solid";
+    return o;
+  }
+  function withDefaults(dr){ return normalizeSettings(dr.type, dr); }
+  function mergeDefaults(saved){
     const base = factoryToolDefaults();
-    try{
-      const raw = localStorage.getItem(TOOL_DEFAULTS_KEY);
-      if (raw){
-        const parsed = JSON.parse(raw);
-        ["fib","rect","hline","trend","ray","extended"].forEach(type => {
-          if (parsed && parsed[type]) base[type] = Object.assign(base[type], parsed[type]);
-        });
-        if (parsed && parsed.fib && Array.isArray(parsed.fib.levels) && parsed.fib.levels.length){
-          base.fib.levels = parsed.fib.levels;
-        }
-      }
-    }catch(err){ /* ignore, fall back to factory defaults */ }
+    DRAW_TYPES.forEach(t => { if (saved && saved[t]) base[t] = normalizeSettings(t, Object.assign({}, deepClone(saved[t]))); });
     return base;
   }
-  function saveToolDefaults(){
-    try{ localStorage.setItem(TOOL_DEFAULTS_KEY, JSON.stringify(toolDefaults)); }catch(err){ /* ignore */ }
+  function pickSettings(obj, type){
+    const out = {};
+    Object.keys(factoryToolDefaults()[type] || {}).forEach(k => { if (obj[k] !== undefined) out[k] = deepClone(obj[k]); });
+    return out;
   }
-  let toolDefaults = loadToolDefaults();
-  function deepClone(obj){ return JSON.parse(JSON.stringify(obj)); }
-  // Style fields attached to every new drawing so its color/width/etc. can later be
-  // customized from the right-click context menu ("Gaya Gambar"). Seeded from the
-  // user's saved per-tool defaults (toolDefaults), not a fixed hardcoded style.
+  function applySettings(target, settings, type){
+    Object.keys(settings || {}).forEach(k => { target[k] = deepClone(settings[k]); });
+    return normalizeSettings(type || target.type, target);
+  }
+  // Pengaturan yang menempel pada setiap gambar BARU (dari bawaan tool; bisa diubah lewat dialog).
   function newDrawingExtra(type){
-    const d = toolDefaults[type] || toolDefaults.trend;
-    return deepClone(d);
+    return deepClone(toolDefaults[type] || toolDefaults.trend);
   }
   function hexToRgba(hex, alpha){
     hex = (hex || DRAW_DEFAULT_COLOR).replace("#","");
     if (hex.length === 3) hex = hex.split("").map(c=>c+c).join("");
     const r = parseInt(hex.substring(0,2),16), g = parseInt(hex.substring(2,4),16), b = parseInt(hex.substring(4,6),16);
     return `rgba(${r},${g},${b},${alpha})`;
+  }
+
+  const DASH_PATTERNS = { solid:[], dashed:[6,4], dotted:[2,3] };
+  // harga level Fibonacci (mendukung "membalik" dan skala log)
+  function fibPrice(dr, ratio){
+    let a = dr.p1.price, b = dr.p2.price;
+    if (dr.reverse){ const t = a; a = b; b = t; }
+    if (dr.logScale && a > 0 && b > 0) return Math.exp(Math.log(a) + (Math.log(b) - Math.log(a)) * ratio);
+    return a + (b - a) * ratio;
+  }
+  function drawTag(txt, x, y, align, baseline, size, color, backdrop){
+    ctx.font = size + "px -apple-system,Segoe UI,Roboto,sans-serif";
+    ctx.textAlign = align; ctx.textBaseline = baseline;
+    if (backdrop){
+      const tw = (ctx.measureText(txt) && ctx.measureText(txt).width) || txt.length * size * 0.6;
+      const bx = align === "left" ? x - 2 : align === "right" ? x - tw - 3 : x - tw / 2 - 3;
+      ctx.fillStyle = themeVar("--bg") || "#0a0d13";
+      ctx.globalAlpha = 0.85; ctx.fillRect(bx, y - size / 2 - 1, tw + 6, size + 2); ctx.globalAlpha = 1;
+    }
+    ctx.fillStyle = color;
+    ctx.fillText(txt, x, y);
   }
 
   function drawUserDrawings(priceToY, w, h, padL, padR, padT, padB){
@@ -3370,90 +3527,113 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     const items = activeDrawingDraft ? [...list, activeDrawingDraft] : list;
     const scrForSpec = getActiveScreen();
     const spec = scrForSpec && scrForSpec.symbol ? getSpec(scrForSpec.symbol) : { digits: 2 };
+    const xl = padL, xr = w - padR;
     items.forEach(dr => {
       const isSelected = dr.id === selectedDrawingId;
       const color = dr.color || DRAW_DEFAULT_COLOR;
       const width = dr.width || 1.4;
-      const dashed = dr.dashed !== undefined ? dr.dashed : (dr.type === "hline");
+      const dash = DASH_PATTERNS[dr.lineStyle] || (dr.dashed ? DASH_PATTERNS.dashed : []);
       const x1 = idxToXPx(timeToIdx(dCur, dr.p1.t)), y1 = priceToY(dr.p1.price);
       let x2, y2;
-      if (dr.type === "hline"){ x2 = w - padR; y2 = y1; }
+      if (dr.type === "hline"){ x2 = xr; y2 = y1; }
       else { x2 = idxToXPx(timeToIdx(dCur, dr.p2.t)); y2 = priceToY(dr.p2.price); }
-      let hb = [x1, y1, x2, y2]; // ujung garis untuk hit-test (Ray/Extended diperpanjang sampai tepi chart)
+      let hb = [x1, y1, x2, y2];        // ujung garis untuk hit-test (garis diperpanjang sampai tepi chart)
+      let box = null;                   // kotak hit-test untuk kotak / fib
 
       ctx.save();
       ctx.strokeStyle = isSelected ? "#ffb020" : color;
       ctx.lineWidth = isSelected ? Math.max(2, width) : width;
+      ctx.setLineDash(dash);
 
       if (dr.type === "rect"){
         const rx = Math.min(x1,x2), ry = Math.min(y1,y2), rw = Math.abs(x2-x1), rh = Math.abs(y2-y1);
-        if (dr.fill !== false){
-          ctx.fillStyle = isSelected ? "rgba(255,176,32,.10)" : hexToRgba(dr.fillColor || color, 0.12);
+        if (dr.fill){
+          ctx.fillStyle = isSelected ? "rgba(255,176,32,.10)" : hexToRgba(dr.fillColor || color, (dr.fillOpacity === undefined ? 12 : dr.fillOpacity) / 100);
           ctx.fillRect(rx, ry, rw, rh);
         }
-        if (dashed) ctx.setLineDash([6,4]);
-        ctx.strokeRect(rx, ry, rw, rh);
-        ctx.setLineDash([]);
+        if (dr.border !== false) ctx.strokeRect(rx, ry, rw, rh);
+        box = [rx, ry, rx + rw, ry + rh];
       } else if (dr.type === "hline"){
-        if (dashed) ctx.setLineDash([6,4]);
-        ctx.beginPath(); ctx.moveTo(padL, y1); ctx.lineTo(x2, y1); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(xl, y1); ctx.lineTo(xr, y1); ctx.stroke();
         ctx.setLineDash([]);
+        if (dr.showPrice) drawTag(dr.p1.price.toFixed(spec.digits), xr - 4, y1 + 3, "right", "top", 11, isSelected ? "#ffb020" : color);
+        if (dr.text){
+          const al = dr.textH === "left" ? "left" : dr.textH === "center" ? "center" : "right";
+          drawTag(dr.text, al === "left" ? xl + 6 : al === "center" ? (xl + xr) / 2 : xr - 6, y1 - 3, al, "bottom", 12, isSelected ? "#ffb020" : color);
+        }
       } else if (dr.type === "fib"){
-        const levels = dr.levels ? dr.levels : defaultFibLevels();
-        const extend = !!dr.extend;
-        const fx1raw = Math.min(x1,x2), fx2raw = Math.max(x1,x2);
-        const fx1 = extend ? padL : fx1raw;
-        const fx2 = extend ? (w - padR) : fx2raw;
-        levels.filter(lv => lv.enabled !== false).forEach(lv => {
-          const price = dr.p1.price + (dr.p2.price - dr.p1.price) * lv.value;
-          const y = priceToY(price);
-          ctx.strokeStyle = isSelected ? "#ffb020" : (lv.color || "#787b86");
-          ctx.lineWidth = (lv.value === 0 || lv.value === 1) ? 1.6 : 1;
+        const levels = (dr.levels || []).filter(lv => lv.enabled !== false).slice().sort((a, b) => a.value - b.value);
+        const fx1 = Math.min(x1, x2), fx2raw = Math.max(x1, x2);
+        const fx2 = dr.extendRight ? Math.max(xr, fx2raw) : fx2raw;
+        const colorOf = (lv) => dr.oneColor ? color : (lv.color || "#787b86");
+        const fs = dr.fontSize || 12;
+        const ys = levels.map(lv => priceToY(fibPrice(dr, lv.value)));
+        if (dr.fill){   // latar: pita antar level, berwarna level di ujungnya
+          for (let i = 1; i < levels.length; i++){
+            ctx.fillStyle = hexToRgba(colorOf(levels[i]), (dr.fillOpacity === undefined ? 12 : dr.fillOpacity) / 100);
+            ctx.fillRect(fx1, Math.min(ys[i-1], ys[i]), fx2 - fx1, Math.abs(ys[i] - ys[i-1]));
+          }
+        }
+        levels.forEach((lv, i) => {
+          const price = fibPrice(dr, lv.value), y = ys[i], col = isSelected ? "#ffb020" : colorOf(lv);
+          ctx.strokeStyle = col;
+          ctx.lineWidth = isSelected ? Math.max(2, width) : width;
+          ctx.setLineDash(dash);
           ctx.beginPath(); ctx.moveTo(fx1, y); ctx.lineTo(fx2, y); ctx.stroke();
-          if (dr.showLabels !== false){
-            ctx.font = "11px -apple-system,Segoe UI,Roboto,sans-serif";
-            ctx.fillStyle = ctx.strokeStyle;
-            ctx.textBaseline = "bottom";
-            ctx.fillText(`${(lv.value*100).toFixed(1)}%  ${price.toFixed(spec.digits)}`, fx2raw + 4, y - 2);
+          ctx.setLineDash([]);
+          const parts = [];
+          if (dr.showLevels !== false) parts.push(dr.levelMode === "value" ? String(+lv.value.toFixed(3)) : (lv.value * 100).toFixed(1) + "%");
+          if (dr.showPrice !== false) parts.push(price.toFixed(spec.digits));
+          if (parts.length){
+            const al = dr.labelH === "right" ? "right" : dr.labelH === "center" ? "center" : "left";
+            const lx = al === "left" ? fx1 + 4 : al === "right" ? fx2 - 4 : (fx1 + fx2) / 2;
+            const lv_ = dr.labelV === "top" ? ["bottom", y - 3] : dr.labelV === "bottom" ? ["top", y + 3] : ["middle", y];
+            drawTag(parts.join("  "), lx, lv_[1], al, lv_[0], fs, col, dr.labelV !== "top" && dr.labelV !== "bottom");
           }
         });
-        if (dr.fill !== false){
-          const yTop = priceToY(Math.max(dr.p1.price, dr.p2.price));
-          const yBot = priceToY(Math.min(dr.p1.price, dr.p2.price));
-          ctx.fillStyle = "rgba(79,140,255,.05)";
-          ctx.fillRect(fx1raw, yTop, fx2raw-fx1raw, yBot-yTop);
+        if (dr.showText && dr.text && levels.length){
+          const yA = priceToY(fibPrice(dr, 0)), yB = priceToY(fibPrice(dr, 1));
+          const top = Math.min(yA, yB), bot = Math.max(yA, yB);
+          const al = dr.textH === "left" ? "left" : dr.textH === "right" ? "right" : "center";
+          const tx = al === "left" ? fx1 + 6 : al === "right" ? fx2 - 6 : (fx1 + fx2) / 2;
+          const ty = dr.textV === "top" ? [top + 4, "top"] : dr.textV === "bottom" ? [bot - 4, "bottom"] : [(top + bot) / 2, "middle"];
+          drawTag(dr.text, tx, ty[0], al, ty[1], fs + 1, isSelected ? "#ffb020" : color);
         }
-      } else if (dr.type === "ray" || dr.type === "extended"){
+        const yMin = ys.length ? Math.min(...ys, y1, y2) : Math.min(y1, y2), yMax = ys.length ? Math.max(...ys, y1, y2) : Math.max(y1, y2);
+        box = [fx1, yMin, fx2, yMax];
+      } else {   // trend / ray / extended
         let ax = x1, ay = y1, bx = x2, by = y2;
         const dx = x2 - x1;
         if (dx !== 0){
-          const m = (y2 - y1) / dx, xl = padL, xr = w - padR;
-          const yAt = (x) => y1 + m * (x - x1);
-          if (dr.type === "extended"){ ax = xl; ay = yAt(xl); bx = xr; by = yAt(xr); }
-          else { bx = dx > 0 ? xr : xl; by = yAt(bx); }
+          const m = (y2 - y1) / dx, yAt = (x) => y1 + m * (x - x1);
+          let extL = false, extR = false;
+          if (dr.type === "extended"){ extL = extR = true; }
+          else if (dr.type === "ray"){ if (dx > 0) extR = true; else extL = true; }
+          else { extL = !!dr.extendLeft; extR = !!dr.extendRight; }
+          const leftIsP1 = x1 <= x2;
+          let sx = leftIsP1 ? x1 : x2, sy = leftIsP1 ? y1 : y2, ex = leftIsP1 ? x2 : x1, ey = leftIsP1 ? y2 : y1;
+          if (extL){ sx = xl; sy = yAt(xl); }
+          if (extR){ ex = xr; ey = yAt(xr); }
+          ax = sx; ay = sy; bx = ex; by = ey;
         }
         hb = [ax, ay, bx, by];
-        if (dashed) ctx.setLineDash([6,4]);
         ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
         ctx.setLineDash([]);
-      } else { // trend
-        if (dashed) ctx.setLineDash([6,4]);
-        ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
-        ctx.setLineDash([]);
+        if (dr.showPrice){
+          const col = isSelected ? "#ffb020" : color;
+          drawTag(dr.p1.price.toFixed(spec.digits), x1, y1 - 6, "center", "bottom", 11, col);
+          drawTag(dr.p2.price.toFixed(spec.digits), x2, y2 - 6, "center", "bottom", 11, col);
+        }
       }
       ctx.restore();
 
       if (dr.id != null){
-        // handles for selected drawing, and hit-box registration for all drawings (body drag)
-        if (dr.type === "rect" || dr.type === "fib"){
-          drawingHitboxes.push({ id:dr.id, kind: dr.type === "fib" ? "body-fib" : "body-rect", x1:Math.min(x1,x2), y1:Math.min(y1,y2), x2:Math.max(x1,x2), y2:Math.max(y1,y2) });
-        } else if (dr.type === "hline"){
-          drawingHitboxes.push({ id:dr.id, kind:"body-hline", y: y1, x1: padL, x2: x2 });
-        } else {
-          drawingHitboxes.push({ id:dr.id, kind:"body-line", x1:hb[0], y1:hb[1], x2:hb[2], y2:hb[3] });
-        }
+        // hit-box untuk semua gambar (geser badan) + handle untuk gambar terpilih
+        if (box) drawingHitboxes.push({ id:dr.id, kind: dr.type === "fib" ? "body-fib" : "body-rect", x1:box[0], y1:box[1], x2:box[2], y2:box[3] });
+        else if (dr.type === "hline") drawingHitboxes.push({ id:dr.id, kind:"body-hline", y: y1, x1: padL, x2: x2 });
+        else drawingHitboxes.push({ id:dr.id, kind:"body-line", x1:hb[0], y1:hb[1], x2:hb[2], y2:hb[3] });
         if (isSelected){
-          [["p1",x1,y1]].concat(dr.type==="hline" ? [] : [["p2",x2,y2]]).forEach(([handle,hx,hy]) => {
+          [["p1",x1,y1]].concat(dr.type === "hline" ? [] : [["p2",x2,y2]]).forEach(([handle,hx,hy]) => {
             ctx.save();
             ctx.fillStyle = "#ffb020";
             ctx.beginPath(); ctx.arc(hx,hy,5,0,Math.PI*2); ctx.fill();
@@ -3734,7 +3914,11 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     const scr = getActiveScreen();
     if (!scr || !scr.symbol) return;
     const rect = chartCanvas.getBoundingClientRect();
-    const mx = e.clientX - rect.left;
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    if (drawTool === "cursor" && mx < rect.width - AXIS_W){
+      const hit = findDrawingHitAt(mx, my);
+      if (hit){ openDrawSettings(hit.id); return; }
+    }
     if (mx >= rect.width - AXIS_W){
       scr.priceScale = { mode: "auto" };
     } else {
@@ -3897,6 +4081,7 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
   window.addEventListener("keydown", (e) => {
     const typingInField = ["INPUT","SELECT","TEXTAREA"].includes(document.activeElement && document.activeElement.tagName);
     if (e.key === "Escape"){
+      if (!el("drawSettingsModal").classList.contains("hidden")){ dsCancel(); return; }
       if (isMenuOpen()){ closeMenu(); return; }
       if (!el("modeModal").classList.contains("hidden")){ closeModeModal(); return; }
       if (!el("exitSaveModal").classList.contains("hidden")){ closeExitSaveModal(); return; }
@@ -4280,12 +4465,18 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     const wrap = el("chartWrap");
     let dragging = false, offX = 0, offY = 0;
 
+    // Kunci posisi saat ini (px) SEBELUM transform/bottom dilepas. Tanpa ini panel melompat ke posisi
+    // "auto" di luar area chart dan terlihat hilang (bug lama saat klik kotak tanggal / tombol di header).
     function beginDrag(clientX, clientY){
-      dragging = true;
+      const rect = panel.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
+      panel.style.left = (rect.left - wr.left) + "px";
+      panel.style.top = (rect.top - wr.top) + "px";
       panel.style.transform = "none";
       panel.style.bottom = "auto";
-      const rect = panel.getBoundingClientRect();
+      panel.style.right = "auto";
       offX = clientX - rect.left; offY = clientY - rect.top;
+      dragging = true;
+      panel.classList.add("dragging");
     }
     function moveDrag(clientX, clientY){
       if (!dragging) return;
@@ -4297,17 +4488,24 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       panel.style.left = x + "px";
       panel.style.top = y + "px";
     }
+    function endDrag(){ dragging = false; panel.classList.remove("dragging"); }
+    // kontrol interaktif di header (tanggal, tombol, kolom isian) tidak boleh memulai geser
+    const interactive = (t) => !!(t && t.closest && t.closest("button, input, select, label, a"));
 
     handle.addEventListener("mousedown", (e) => {
-      if (e.target.closest(".rf-repick")) return; // don't start a drag from the repick button
+      if (interactive(e.target)) return;
       beginDrag(e.clientX, e.clientY);
       e.preventDefault();
     });
+    handle.addEventListener("dblclick", (e) => {   // dobel-klik header = perkecil / perbesar
+      if (interactive(e.target)) return;
+      el("rfMinimizeBtn").click();
+    });
     window.addEventListener("mousemove", (e) => moveDrag(e.clientX, e.clientY));
-    window.addEventListener("mouseup", () => { dragging = false; });
+    window.addEventListener("mouseup", endDrag);
 
     handle.addEventListener("touchstart", (e) => {
-      if (e.target.closest(".rf-repick")) return;
+      if (interactive(e.target)) return;
       const t = e.touches[0];
       beginDrag(t.clientX, t.clientY);
     }, { passive:true });
@@ -4316,7 +4514,9 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
       const t = e.touches[0];
       moveDrag(t.clientX, t.clientY);
     }, { passive:true });
-    window.addEventListener("touchend", () => { dragging = false; });
+    window.addEventListener("touchend", endDrag);
+    // memilih tanggal langsung melompat (tanpa harus menekan tombol kalender)
+    el("rfDateInput").addEventListener("change", () => el("rfDateGoBtn").click());
   })();
 
   /* ============================================================
@@ -4685,7 +4885,8 @@ download: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
     initTimeSettings();
     initMenu();
     initModes();
-    loadDrawings();
+    loadDrawStore("guest");
+    initDrawSettings();
     setInterval(saveDrawingsIfChanged, 1500);
     window.addEventListener("beforeunload", saveDrawingsIfChanged);
     setInterval(() => { if (isMenuOpen() && menuSection === "time") updateTimePreview(); }, 1000);
