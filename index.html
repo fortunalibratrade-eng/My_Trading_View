@@ -145,38 +145,7 @@
       <button class="dtool" data-tool="extended" title="Garis Extended (dua arah)"><span data-icon="extendedline" data-icon-size="15"></span></button>
       <button class="dtool" data-tool="rect" title="Kotak"><span data-icon="rect" data-icon-size="15"></span></button>
       <button class="dtool" data-tool="fib" title="Fibonacci Retracement" style="font-size:10.5px;font-weight:700;">Fib</button>
-      <div class="tool-style-wrap">
-        <button id="toolStyleBtn" class="dtool" title="Pilih tool gambar dulu" disabled><span data-icon="settings" data-icon-size="15"></span></button>
-        <div id="toolStylePopover" class="popover toolstyle-popover hidden">
-          <div class="ctx-title" id="toolStyleTitle">Gaya Gambar</div>
-
-          <div class="ctx-row ctx-sub" id="tsColorRow"><span>Warna</span><input type="color" id="tsColor" value="#4f8cff"></div>
-          <div class="ctx-row ctx-sub" id="tsWidthRow">
-            <span>Ketebalan</span>
-            <select id="tsWidth">
-              <option value="1">Tipis</option>
-              <option value="1.4">Normal</option>
-              <option value="2">Tebal</option>
-              <option value="3">Sangat Tebal</option>
-            </select>
-          </div>
-          <div class="ctx-row" id="tsDashedRow"><label><input type="checkbox" id="tsDashed"> Garis Putus-putus</label></div>
-
-          <div class="ctx-row hidden" id="tsRectFillRow"><label><input type="checkbox" id="tsRectFillChk"> Isi Warna Kotak</label></div>
-          <div class="ctx-row ctx-sub hidden" id="tsRectFillColorRow"><span>Warna Isi</span><input type="color" id="tsRectFillColor" value="#4f8cff"></div>
-
-          <div id="tsFibExtra" class="hidden">
-            <div class="ctx-row"><label><input type="checkbox" id="tsFibExtend"> Perpanjang Garis</label></div>
-            <div class="ctx-row"><label><input type="checkbox" id="tsFibFill" checked> Isi Area Antar Level</label></div>
-            <div class="ctx-row"><label><input type="checkbox" id="tsFibLabels" checked> Tampilkan Label %</label></div>
-            <div class="ctx-title" style="margin-top:10px;">Level Fibonacci</div>
-            <div id="tsFibLevelList"></div>
-            <div class="ctx-row"><button id="tsFibAddLevel" class="ctx-action">+ Tambah Level</button></div>
-            <div class="ctx-row"><button id="tsFibResetLevels" class="ctx-action">Reset ke Default</button></div>
-          </div>
-          <div class="ts-hint">Bawaan untuk gambar baru. Klik-kanan gambar yang sudah ada untuk mengubahnya satu-satu.</div>
-        </div>
-      </div>
+      <button id="toolStyleBtn" class="dtool" title="Pengaturan gambar (klik gambar atau pilih tool dulu)"><span data-icon="settings" data-icon-size="15"></span></button>
       <div class="dtool-sep"></div>
       <button id="chartTypeBtn" class="dtool" title="Ganti tipe chart: Candlestick / Line"><span data-icon="candlestick" data-icon-size="15"></span></button>
       <div class="dtool-sep"></div>
@@ -266,34 +235,8 @@
         <div class="ctx-row ctx-sub"><span>Naik</span><input type="color" id="ctxUpColor" value="#17c964"></div>
         <div class="ctx-row ctx-sub"><span>Turun</span><input type="color" id="ctxDownColor" value="#f5455c"></div>
       </div>
-      <div class="ctx-sep hidden" id="ctxDrawStyleSep"></div>
-      <div class="ctx-section hidden" id="ctxDrawStyleSection">
-        <div class="ctx-title" id="ctxDrawStyleTitle">Gaya Gambar</div>
-        <div class="ctx-row ctx-sub" id="ctxDrawColorRow"><span>Warna</span><input type="color" id="ctxDrawColor" value="#4f8cff"></div>
-        <div class="ctx-row ctx-sub" id="ctxDrawWidthRow">
-          <span>Ketebalan</span>
-          <select id="ctxDrawWidth">
-            <option value="1">Tipis</option>
-            <option value="1.4">Normal</option>
-            <option value="2">Tebal</option>
-            <option value="3">Sangat Tebal</option>
-          </select>
-        </div>
-        <div class="ctx-row" id="ctxDrawDashedRow"><label><input type="checkbox" id="ctxDrawDashed"> Garis Putus-putus</label></div>
-
-        <div class="ctx-row hidden" id="ctxRectFillRow"><label><input type="checkbox" id="ctxRectFillChk"> Isi Warna Kotak</label></div>
-        <div class="ctx-row ctx-sub hidden" id="ctxRectFillColorRow"><span>Warna Isi</span><input type="color" id="ctxRectFillColor" value="#4f8cff"></div>
-
-        <div id="ctxFibExtra" class="hidden">
-          <div class="ctx-row"><label><input type="checkbox" id="ctxFibExtend"> Perpanjang Garis</label></div>
-          <div class="ctx-row"><label><input type="checkbox" id="ctxFibFill" checked> Isi Area Antar Level</label></div>
-          <div class="ctx-row"><label><input type="checkbox" id="ctxFibLabels" checked> Tampilkan Label %</label></div>
-          <div class="ctx-title" style="margin-top:10px;">Level Fibonacci</div>
-          <div id="ctxFibLevelList"></div>
-          <div class="ctx-row"><button id="ctxFibAddLevel" class="ctx-action">+ Tambah Level</button></div>
-          <div class="ctx-row"><button id="ctxFibResetLevels" class="ctx-action">Reset ke Default</button></div>
-        </div>
-      </div>
+      <div class="ctx-sep"></div>
+      <div class="ctx-row"><button id="ctxDrawSettings" class="ctx-action hidden"><span data-icon="settings" data-icon-size="14"></span> Pengaturan Gambar…</button></div>
       <div class="ctx-sep"></div>
       <div class="ctx-row"><button id="ctxResetView" class="ctx-action"><span data-icon="rotateccw" data-icon-size="14"></span> Reset Tampilan Chart</button></div>
       <div class="ctx-row"><button id="ctxDeleteDrawing" class="ctx-action danger hidden"><span data-icon="trash" data-icon-size="14"></span> Hapus Gambar Ini</button></div>
@@ -580,6 +523,34 @@
 <div id="modeFx" class="mode-fx hidden" aria-hidden="true">
   <div class="mfx-scan"></div>
   <div class="mfx-text"><span id="modeFxTitle"></span><small id="modeFxSub"></small></div>
+</div>
+
+<div id="drawSettingsModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="dsTitle">
+  <div class="ds-box">
+    <div class="ds-head">
+      <div id="dsTitle" class="ds-title">Pengaturan</div>
+      <button id="dsCloseBtn" class="sp-close" title="Batal (Esc)"><span data-icon="close" data-icon-size="13"></span></button>
+    </div>
+    <div id="dsBody" class="ds-body"></div>
+    <div class="ds-foot">
+      <div class="ds-tpl">
+        <select id="dsTemplate" class="ds-select" title="Template pengaturan"></select>
+        <button id="dsTplSave" class="mini-btn ds-mini" title="Simpan pengaturan ini sebagai template">Simpan template</button>
+        <button id="dsTplDel" class="mini-btn ds-mini danger" title="Hapus template yang dipilih">Hapus</button>
+      </div>
+      <div id="dsTplNameRow" class="ds-tplname hidden">
+        <input id="dsTplName" type="text" maxlength="40" placeholder="Nama template…" autocomplete="off">
+        <button id="dsTplConfirm" class="mini-btn ds-mini">Simpan</button>
+        <button id="dsTplCancel" class="mini-btn ds-mini">Batal</button>
+      </div>
+      <div class="ds-actions">
+        <button id="dsDefaultBtn" class="mini-btn ds-mini" title="Pakai pengaturan ini untuk gambar baru dengan tool yang sama">Jadikan bawaan</button>
+        <span class="ds-spacer"></span>
+        <button id="dsCancelBtn" class="mini-btn ds-btn">Batal</button>
+        <button id="dsOkBtn" class="place-btn ds-btn">Ok</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <div id="exitSaveModal" class="modal-overlay hidden">
